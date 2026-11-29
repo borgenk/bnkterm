@@ -865,6 +865,26 @@ mod tests {
         assert_eq!(cache.glyphs.generation, 2);
     }
 
+    #[test]
+    fn mid_frame_atlas_growth_does_not_duplicate_uploads_or_orphan_slots() {
+        let fonts = Fonts::new(&[16]).expect("default font");
+        // 32 texels square, so this one frame grows the atlas while it packs.
+        let mut cache = GlyphCache {
+            glyphs: Atlas::with_bounds(1, 32, 128),
+            ..GlyphCache::default()
+        };
+        let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let frame = build_frame(&fonts, &prose(text), &mut cache, GAMMA);
+
+        assert!(cache.glyphs.generation > 0, "atlas should have grown");
+        assert_eq!(glyph_quads(&frame), text.len());
+        assert_eq!(
+            frame.glyph_upload.regions.len(),
+            text.len(),
+            "each distinct glyph must be packed and uploaded exactly once after growth"
+        );
+    }
+
     /// A screen holding more distinct glyphs than a slot map drops the map on every
     /// frame. The first drop wipes the atlas; the ones after it must not, or every
     /// frame would rebuild and recreate both textures behind a device wait.

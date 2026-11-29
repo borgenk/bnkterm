@@ -72,6 +72,15 @@ impl Atlas {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_bounds(bpp: u32, start: u32, max: u32) -> Self {
+        let mut atlas = Self::with_max(bpp, max);
+        let side = start.min(max);
+        atlas.width = side;
+        atlas.height = side;
+        atlas
+    }
+
     pub fn info(&self) -> AtlasInfo {
         AtlasInfo {
             width: self.width,
@@ -151,6 +160,15 @@ impl Atlas {
             self.spent = true;
         }
         self.dropped_since_wipe = true;
+    }
+
+    /// Empty the atlas at its current size and generation, queued uploads included.
+    /// A frame build that grew the atlas restarts from here, so what it packed after
+    /// the growth is packed and uploaded once, by the restarted build.
+    pub(super) fn clear_slots(&mut self) {
+        self.shelves.clear();
+        self.next_y = 0;
+        self.pending.clear();
     }
 
     /// Empty the atlas at `side` texels square and bump the generation, which kills

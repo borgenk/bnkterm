@@ -133,8 +133,8 @@ impl GlyphCache {
         self.ascii_slots.iter().find(|r| r.face == face)?.slots[i]
     }
 
-    /// Drop every slot record that points into an atlas wiped since `glyphs_gen` or
-    /// `emoji_gen`.
+    /// Drop every slot record that points into an atlas wiped since glyphs_gen or
+    /// emoji_gen, and empty that atlas of what was packed into it since.
     pub(super) fn reset_for(&mut self, glyphs_gen: u32, emoji_gen: u32) {
         if self.glyphs.generation != glyphs_gen {
             self.scalar_slots.clear();
@@ -144,10 +144,12 @@ impl GlyphCache {
             // them exactly as it does the map, and forgetting them here would leave
             // every ASCII glyph pointing into a dead slot.
             self.ascii_slots.clear();
+            self.glyphs.clear_slots();
         }
         if self.emoji.generation != emoji_gen {
             self.cluster_slots.clear();
             self.cell_cluster_slots.clear();
+            self.emoji.clear_slots();
         }
     }
 
