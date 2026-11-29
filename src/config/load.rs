@@ -95,7 +95,7 @@ fn load_from(path: &Path) -> (Config, Vec<Problem>) {
 pub fn parse(text: &str) -> (Config, Vec<Problem>) {
     let mut config = Config::default();
     let mut problems = Vec::new();
-    // The first list entry replaces defaults; later entries append in file order.
+    // A font list's first line replaces its defaults; later lines append in file order.
     let mut replaced: Vec<&str> = Vec::new();
 
     for (index, raw) in text.lines().enumerate() {
@@ -157,17 +157,13 @@ fn apply(
     field: &str,
     value: &str,
 ) -> Result<(), String> {
-    if field == "tab_remote_program" && value.len() > PROGRAM_NAME_MAX {
-        return Err(format!(
-            "tab_remote_program {value:?} never matches: the kernel keeps only the first \
-             {PROGRAM_NAME_MAX} bytes of a program's name"
-        ));
+    if field == "tab_remote_program" {
+        return remote_program(&mut config.tab_bar.remote_programs, value);
     }
     let list = match field {
         "font" => Some(("font", &mut config.fonts.families)),
         "ui_font" => Some(("ui_font", &mut config.fonts.ui)),
         "fallback_font" => Some(("fallback_font", &mut config.fonts.fallback)),
-        "tab_remote_program" => Some(("tab_remote_program", &mut config.tab_bar.remote_programs)),
         _ => None,
     };
     if let Some((key, list)) = list {
@@ -252,6 +248,31 @@ fn apply(
 }
 
 /// A color from any spec the terminal already understands.
+/// Apply one `tab_remote_program` line. The programs are a set with no order to
+/// express, so a name adds to the defaults and `-name` takes one out.
+fn remote_program(programs: &mut Vec<String>, value: &str) -> Result<(), String> {
+    if let Some(name) = value.strip_prefix('-') {
+        let before = programs.len();
+        programs.retain(|program| program != name);
+        if programs.len() == before {
+            return Err(format!(
+                "tab_remote_program {value:?} removes nothing: {name:?} is not in the list"
+            ));
+        }
+        return Ok(());
+    }
+    if value.len() > PROGRAM_NAME_MAX {
+        return Err(format!(
+            "tab_remote_program {value:?} never matches: the kernel keeps only the first \
+             {PROGRAM_NAME_MAX} bytes of a program's name"
+        ));
+    }
+    if !programs.iter().any(|program| program == value) {
+        programs.push(value.to_string());
+    }
+    Ok(())
+}
+
 fn color(value: &str) -> Result<Rgb, String> {
     parse_x11_color(value.as_bytes())
         .ok_or_else(|| format!("{value:?} is not a color like #1e1e2e or rgb:1e/1e/2e"))
@@ -409,21 +430,44 @@ mod tests {
     }
 
     #[test]
-    fn remote_programs_are_a_list_of_names_the_kernel_can_report() {
-        let config = clean("tab_remote_program et\ntab_remote_program sshpass");
-        assert_eq!(config.tab_bar.remote_programs, ["et", "sshpass"]);
+    fn remote_programs_add_to_the_defaults_and_a_minus_takes_one_out() {
+        let config = clean("tab_remote_program et\ntab_remote_program ssh");
+        assert_eq!(
+            config.tab_bar.remote_programs,
+            ["ssh", "mosh-client", "autossh", "et"],
+            "a name adds to the defaults, and one already there is not repeated"
+        );
 
-        let fits = "a".repeat(PROGRAM_NAME_MAX);
-        let config = clean(&format!("tab_remote_program {fits}"));
-        assert_eq!(config.tab_bar.remote_programs, [fits.as_str()]);
+        let config = clean("tab_remote_program -autossh\ntab_remote_program -ssh");
+        assert_eq!(config.tab_bar.remote_programs, ["mosh-client"]);
 
-        // `comm` is cut to 15 bytes, so a longer name can never match.
-        let (config, problems) = parse(&format!("tab_remote_program {fits}b"));
+        let config = clean("tab_remote_program -ssh\ntab_remote_program ssh");
+        assert_eq!(
+            config.tab_bar.remote_programs,
+            ["mosh-client", "autossh", "ssh"],
+            "lines apply in file order"
+        );
+
+        let (config, problems) = parse("tab_remote_program -autosh");
         assert_eq!(
             config.tab_bar.remote_programs,
             Config::default().tab_bar.remote_programs,
-            "a refused first line leaves the defaults standing"
+            "a removal that matches nothing changes nothing"
         );
+        assert_eq!(problems.len(), 1, "and is reported: {problems:?}");
+        assert!(problems[0].message.contains("autosh"), "{problems:?}");
+    }
+
+    #[test]
+    fn remote_programs_are_names_the_kernel_can_report() {
+        let defaults = Config::default().tab_bar.remote_programs;
+        let fits = "a".repeat(PROGRAM_NAME_MAX);
+        let config = clean(&format!("tab_remote_program {fits}"));
+        assert_eq!(config.tab_bar.remote_programs.last(), Some(&fits));
+
+        // `comm` is cut to 15 bytes, so a longer name can never match.
+        let (config, problems) = parse(&format!("tab_remote_program {fits}b"));
+        assert_eq!(config.tab_bar.remote_programs, defaults);
         assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
