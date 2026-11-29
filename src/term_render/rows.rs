@@ -733,6 +733,7 @@ mod tests {
                 ascent: h - descent,
                 descent,
                 lock_glyph: false,
+                remote_glyph: false,
             }
         });
         let metrics = sizes

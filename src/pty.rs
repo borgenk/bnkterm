@@ -35,6 +35,10 @@ use core::ffi::{c_char, c_int, c_short, c_ulong};
 use crate::error::{Error, Result};
 use crate::platform::ffi;
 
+/// The most bytes of a program's name the kernel keeps in `comm` (`TASK_COMM_LEN` less
+/// its NUL), so the longest name [`Pty::foreground_program`] can return.
+pub const PROGRAM_NAME_MAX: usize = 15;
+
 /// One variable of the environment a shell starts with: set to `value`, or removed when
 /// `value` is `None`.
 #[derive(Clone, PartialEq, Eq, Debug)]

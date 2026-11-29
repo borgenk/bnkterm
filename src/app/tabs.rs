@@ -807,11 +807,13 @@ impl Tabs {
             .collect();
         let labels: Vec<_> = titles
             .iter()
+            .zip(&self.entries)
             .enumerate()
-            .map(|(index, title)| TabLabel {
+            .map(|(index, (title, entry))| TabLabel {
                 title,
                 active: index == self.active,
                 marker: self.marker(index),
+                remote: entry.core.is_remote(&self.cfg),
             })
             .collect();
         self.bar_slots = tab_bar::layout(cols, &labels, &self.cfg);
@@ -884,7 +886,7 @@ impl Tabs {
 mod tests {
     use crate::app::message::{PointerEvent, Side};
     use crate::app::tabs::*;
-    use crate::input::{Key, Mods};
+    use crate::input::{Key, KeyEvent, Mods};
     use crate::platform::geom::Scale;
     use crate::platform::verdict::{Refusal, Verdict};
     use crate::program_status::State;
@@ -1565,6 +1567,50 @@ mod tests {
             .collect();
         assert_eq!(titles.first(), Some(&"build"));
         assert_eq!(titles.len(), 2);
+    }
+
+    /// Whether each tab's slot carries the remote icon, in bar order.
+    fn remotes(tabs: &Tabs) -> Vec<bool> {
+        tabs.bar_slots.iter().map(|slot| slot.remote).collect()
+    }
+
+    #[test]
+    fn a_remote_program_marks_its_tab_while_it_holds_the_terminal() {
+        // A shell with job control hands the terminal to `cat`, standing in for `ssh`.
+        let script = "set -m; while IFS= read -r line; do /bin/cat; printf 'ready\\n'; done";
+        let mut live = core(false, 80, 24);
+        if live.spawn_program(&["/bin/sh", "-c", script]).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let mut tabs = demo_tabs(2);
+        tabs.cfg.remote_programs = vec!["cat".to_string()];
+        tabs.entries[0].core = live;
+        tabs.rebuild_bar();
+        assert_eq!(remotes(&tabs), [false, false], "the shell is not remote");
+
+        // The bar follows the foreground job when output settles, and `cat` prints only
+        // what it is fed, so keep feeding it until it holds the terminal.
+        let core = tabs.active_mut();
+        core.key(Key::Enter, Mods::NONE, KeyEvent::Press).unwrap();
+        let stop = Instant::now() + Duration::from_secs(5);
+        while remotes(&tabs) != [true, false] && Instant::now() < stop {
+            tabs.active_mut().paste(b"x\n".to_vec()).unwrap();
+            tabs.pump_all(true).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(remotes(&tabs), [true, false], "the active tab shows it too");
+
+        // EOF ends `cat`, and the shell's next line takes the icon away.
+        let core = tabs.active_mut();
+        core.key(Key::plain('d'), Mods::CTRL, KeyEvent::Press)
+            .unwrap();
+        let stop = Instant::now() + Duration::from_secs(5);
+        while remotes(&tabs) != [false, false] && Instant::now() < stop {
+            tabs.pump_all(true).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(remotes(&tabs), [false, false]);
     }
 
     #[test]

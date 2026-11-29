@@ -232,8 +232,9 @@ pub(super) struct TerminalCore {
     /// first read (or on a kernel without `/proc` and no shell report).
     cwd: Option<std::path::PathBuf>,
     /// A foreground job's name (`comm`), re-read alongside `cwd`. Labels a tab with
-    /// no explicit title, and selects configured directory prefixes when a title is
-    /// set. `None` at the original shell, before the first read, or on a Flatpak host.
+    /// no explicit title, selects configured directory prefixes when a title is set,
+    /// and marks a remote session. `None` at the original shell, before the first read,
+    /// or on a Flatpak host.
     foreground: Option<String>,
 }
 
@@ -352,6 +353,13 @@ impl TerminalCore {
         }
     }
 
+    /// Whether this tab's foreground job is one of [`TabBarConfig::remote_programs`].
+    pub(in crate::app) fn is_remote(&self, cfg: &TabBarConfig) -> bool {
+        self.foreground
+            .as_deref()
+            .is_some_and(|program| cfg.remote_programs.iter().any(|p| p == program))
+    }
+
     /// The state this tab's status marker shows (`OSC 7501`).
     pub(in crate::app) fn program_status(&self) -> Option<State> {
         self.screen.program_status()
@@ -376,9 +384,8 @@ impl TerminalCore {
 
     /// Re-read the working directory and foreground program from the child and
     /// report whether either changed, so the manager rebuilds the bar only when the
-    /// label might move. Both feed the label and [`TabBarConfig::path_prefix_programs`],
-    /// so a change in either can shift what is shown; the manager applies the cheap
-    /// rebuild without re-deriving here.
+    /// label or the remote icon might change; the manager applies the cheap rebuild
+    /// without re-deriving here.
     pub(super) fn refresh_process(&mut self) -> bool {
         // The shell's own word (`OSC 7`) beats /proc, and it is not a matter of taste:
         // /proc tells us the working directory of the process on *this* machine, which is
@@ -667,6 +674,17 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_is_remote_while_a_listed_program_holds_the_terminal() {
+        let cfg = TabBarConfig::default();
+        let mut core = core_80x24(true);
+        assert!(!core.is_remote(&cfg), "the original shell");
+        core.foreground = Some("ssh".to_string());
+        assert!(core.is_remote(&cfg));
+        core.foreground = Some("htop".to_string());
+        assert!(!core.is_remote(&cfg));
+    }
+
+    #[test]
     fn demo_screen_fills_a_grid_without_panicking() {
         // The demo drives the real parser into the grid; it must stay in bounds
         // for a range of sizes (including tiny ones the box math must clamp for).
@@ -718,6 +736,7 @@ mod tests {
             ascent: 12,
             descent: 4,
             lock_glyph: true,
+            remote_glyph: true,
         };
         let bar = Scrollbar::hidden();
         let list = term_render::build_display_list(&term_render::FrameInputs {

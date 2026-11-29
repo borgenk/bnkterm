@@ -94,6 +94,7 @@ const METRICS: CellMetrics = CellMetrics {
     ascent: 12,
     descent: 4,
     lock_glyph: true,
+    remote_glyph: true,
 };
 
 /// The frame a scenario paints: `screen` at the top-left of `surface` under the default

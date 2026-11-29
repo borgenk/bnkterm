@@ -14,6 +14,7 @@ pub(crate) const METRICS: CellMetrics = CellMetrics {
     ascent: 12,
     descent: 4,
     lock_glyph: true,
+    remote_glyph: true,
 };
 
 /// Run `bytes` into `screen` through a fresh parser.

@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::color::{Rgb, parse_x11_color};
 use crate::config::{Config, FONT_SIZE_RANGE, TAB_BAR_HEIGHT_RANGE, TabBarPosition};
+use crate::pty::PROGRAM_NAME_MAX;
 
 /// A config line the loader could not use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,18 +157,20 @@ fn apply(
     field: &str,
     value: &str,
 ) -> Result<(), String> {
+    if field == "tab_remote_program" && value.len() > PROGRAM_NAME_MAX {
+        return Err(format!(
+            "tab_remote_program {value:?} never matches: the kernel keeps only the first \
+             {PROGRAM_NAME_MAX} bytes of a program's name"
+        ));
+    }
     let list = match field {
-        "font" => Some(&mut config.fonts.families),
-        "ui_font" => Some(&mut config.fonts.ui),
-        "fallback_font" => Some(&mut config.fonts.fallback),
+        "font" => Some(("font", &mut config.fonts.families)),
+        "ui_font" => Some(("ui_font", &mut config.fonts.ui)),
+        "fallback_font" => Some(("fallback_font", &mut config.fonts.fallback)),
+        "tab_remote_program" => Some(("tab_remote_program", &mut config.tab_bar.remote_programs)),
         _ => None,
     };
-    if let Some(list) = list {
-        let key = match field {
-            "font" => "font",
-            "ui_font" => "ui_font",
-            _ => "fallback_font",
-        };
+    if let Some((key, list)) = list {
         if !replaced.contains(&key) {
             replaced.push(key);
             list.clear();
@@ -403,6 +406,25 @@ mod tests {
         assert_eq!((config.tab_bar.height_px, problems.len()), (top, 0));
         let (config, problems) = parse(&format!("tab_bar_height {}", top + 1));
         assert_eq!((config.tab_bar.height_px, problems.len()), (default, 1));
+    }
+
+    #[test]
+    fn remote_programs_are_a_list_of_names_the_kernel_can_report() {
+        let config = clean("tab_remote_program et\ntab_remote_program sshpass");
+        assert_eq!(config.tab_bar.remote_programs, ["et", "sshpass"]);
+
+        let fits = "a".repeat(PROGRAM_NAME_MAX);
+        let config = clean(&format!("tab_remote_program {fits}"));
+        assert_eq!(config.tab_bar.remote_programs, [fits.as_str()]);
+
+        // `comm` is cut to 15 bytes, so a longer name can never match.
+        let (config, problems) = parse(&format!("tab_remote_program {fits}b"));
+        assert_eq!(
+            config.tab_bar.remote_programs,
+            Config::default().tab_bar.remote_programs,
+            "a refused first line leaves the defaults standing"
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

@@ -152,6 +152,8 @@ pub struct TabBarConfig {
     /// The path stays pinned because labels truncate from the end (see
     /// `tab_bar::fit_end`), so the volatile title clips before the directory.
     pub path_prefix_programs: Vec<String>,
+    /// Programs, matched the same way, whose tab carries the remote icon.
+    pub remote_programs: Vec<String>,
 }
 
 impl Default for TabBarConfig {
@@ -173,6 +175,7 @@ impl Default for TabBarConfig {
             divider: Rgb::new(0x3f, 0x46, 0x53),
             label_scale_pct: 85,
             path_prefix_programs: vec!["claude".to_string()],
+            remote_programs: ["ssh", "mosh-client", "autossh"].map(String::from).to_vec(),
         }
     }
 }

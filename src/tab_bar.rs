@@ -39,6 +39,15 @@
 //!   │ ○  claude │ ●  build │ ■  deploy │ ▬  claude │
 //!     working     done       error       blocked
 //! ```
+//!
+//! A tab whose foreground job connects to another machine (`ssh`) carries the remote
+//! icon in the label's colour, on the active tab too: the symbols font's remote glyph, or
+//! three rising bars where no font has it. It sits between the marker and the label, and a
+//! narrow tab drops it before the marker.
+//!
+//! ```text
+//!   │ ⧉ prod │ ●  ⧉ db │       ⧉ the remote glyph, or ▂▄█
+//! ```
 
 use std::ops::Range;
 
@@ -49,7 +58,7 @@ use crate::platform::geom::Rect;
 use crate::platform::grapheme;
 use crate::program_status::State;
 use crate::render::display::{DisplayList, DrawCmd, Fade};
-use crate::term_render::{self, CellMetrics};
+use crate::term_render::{self, CellMetrics, REMOTE_GLYPH};
 use crate::width;
 
 /// One breathing-room column each side of a label, so text never butts against a
@@ -117,6 +126,23 @@ impl BarGeom {
             .first()
             .map_or(0, |slot| slot.cells.len() as i32 * self.metrics.w)
     }
+
+    /// The labels' baseline: the label's ink box (ascent + descent) centred in the strip,
+    /// not its line box, whose line gap sits below the descent and would bias it upward.
+    fn label_baseline(&self) -> i32 {
+        let lm = self.label;
+        self.y + (self.h - lm.ascent - lm.descent) / 2 + lm.ascent
+    }
+
+    /// Every label is the interface sans at one medium weight; the active tab is marked by
+    /// its block and foreground, not a heavier stroke. Medium falls back to regular for a
+    /// family that ships no medium file.
+    fn label_face(&self) -> FaceKey {
+        FaceKey::Ui {
+            size: self.label.size,
+            style: FontStyle::Medium,
+        }
+    }
 }
 
 /// One resolved title supplied by the tabs manager.
@@ -124,6 +150,7 @@ pub(crate) struct TabLabel<'a> {
     pub title: &'a str,
     pub active: bool,
     pub marker: Option<Marker>,
+    pub remote: bool,
 }
 
 /// A tab's status marker, from its program's most demanding report.
@@ -162,6 +189,7 @@ pub(crate) struct Slot {
     pub title: String,
     pub active: bool,
     pub marker: Option<Marker>,
+    pub remote: bool,
 }
 
 /// Give every tab one equal width, clamped into the config bounds, and lay them
@@ -221,6 +249,7 @@ pub(crate) fn layout(cols: usize, labels: &[TabLabel<'_>], cfg: &TabBarConfig) -
                 title,
                 active: label.active,
                 marker: label.marker,
+                remote: label.remote,
             }
         })
         .collect()
@@ -262,18 +291,9 @@ pub(crate) fn fill_bar(
         },
         color: strip_bg.to_u32(),
     });
-    // Center the label's ink box (ascent + descent) in the strip, not the full line
-    // box (`lm.h`): the line height carries the font's line gap, which sits below
-    // the descent, so centering `lm.h` would bias the text upward.
-    let baseline = bar.y + (bar.h - lm.ascent - lm.descent) / 2 + lm.ascent;
-    // Every label is the interface sans at one medium weight (heavier than regular,
-    // lighter than bold); the active tab is marked by its colored block and
-    // foreground, not by a heavier stroke. Medium falls back to regular for a family
-    // that ships no medium file.
-    let face = FaceKey::Ui {
-        size: lm.size,
-        style: FontStyle::Medium,
-    };
+    let baseline = bar.label_baseline();
+    let face = bar.label_face();
+    let icon = RemoteIcon::resolve(fonts, bar);
 
     for (index, slot) in slots.iter().enumerate() {
         // The lifted tab leaves a gap here; it is repainted at its floated x below.
@@ -301,22 +321,20 @@ pub(crate) fn fill_bar(
             });
         }
         let (content_left, content_px) = bar.content_span(slot);
-        let (marker, lead) = marker_room(slot.marker, content_px, lm);
+        let lead = Lead::fit(slot.marker, slot.remote.then_some(icon), content_px, lm);
         let label_x = paint_label(
             out,
             strings,
             fonts,
             &slot.title,
-            content_left + lead,
-            content_px - lead,
+            content_left + lead.px,
+            content_px - lead.px,
             baseline,
             face,
             colors,
             lm,
         );
-        if let Some(marker) = marker {
-            paint_marker(out, marker, label_x, bar, colors);
-        }
+        paint_lead(out, strings, lead, label_x, bar, colors);
     }
 
     // A divider between two adjacent inactive tabs; never beside the active block,
@@ -358,22 +376,20 @@ pub(crate) fn fill_bar(
         });
         let dx = lift.left - bar.block_left(slot);
         let (content_left, content_px) = bar.content_span(slot);
-        let (marker, lead) = marker_room(slot.marker, content_px, lm);
+        let lead = Lead::fit(slot.marker, slot.remote.then_some(icon), content_px, lm);
         let label_x = paint_label(
             out,
             strings,
             fonts,
             &slot.title,
-            content_left + dx + lead,
-            content_px - lead,
+            content_left + dx + lead.px,
+            content_px - lead.px,
             baseline,
             face,
             cfg.active,
             lm,
         );
-        if let Some(marker) = marker {
-            paint_marker(out, marker, label_x, bar, cfg.active);
-        }
+        paint_lead(out, strings, lead, label_x, bar, cfg.active);
     }
 }
 
@@ -487,27 +503,111 @@ fn paint_label(
     start_x
 }
 
-/// The marker to paint in a content span `span` pixels wide, and the pixels to keep
-/// before the label for it. No marker in a span too narrow for the slot and one cell.
-fn marker_room(marker: Option<Marker>, span: i32, lm: CellMetrics) -> (Option<Marker>, i32) {
-    let d = marker_diameter(lm);
-    let lead = 2 * d + marker_gap(d);
-    match marker {
-        Some(marker) if span >= lead + lm.w => (Some(marker), lead),
-        _ => (None, 0),
+/// How the remote icon draws on this font stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RemoteIcon {
+    /// [`REMOTE_GLYPH`], typeset in the label's face.
+    Glyph { advance: i32 },
+    /// Three rising bars, where no font has the glyph.
+    Bars,
+}
+
+impl RemoteIcon {
+    fn resolve(fonts: &Fonts, bar: &BarGeom) -> Self {
+        if !bar.label.remote_glyph {
+            return RemoteIcon::Bars;
+        }
+        let advance = fonts
+            .glyph_face(bar.label_face(), REMOTE_GLYPH)
+            .advance(REMOTE_GLYPH);
+        RemoteIcon::Glyph {
+            advance: (advance.round() as i32).max(1),
+        }
+    }
+
+    fn width(self, d: i32) -> i32 {
+        match self {
+            RemoteIcon::Glyph { advance } => advance,
+            RemoteIcon::Bars => bars_width(d),
+        }
     }
 }
 
-/// Paint `marker` ending one gap before `label_x`, centred on the strip.
-fn paint_marker(
+/// What a slot paints before its label, and the pixels kept for it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Lead {
+    marker: Option<Marker>,
+    remote: Option<RemoteIcon>,
+    px: i32,
+}
+
+impl Lead {
+    /// The most of `marker` and the remote icon that fits a content span `span` pixels
+    /// wide beside one label cell. The marker outranks the icon.
+    fn fit(marker: Option<Marker>, remote: Option<RemoteIcon>, span: i32, lm: CellMetrics) -> Lead {
+        let d = marker_diameter(lm);
+        let gap = marker_gap(d);
+        let marker_px = 2 * d + gap;
+        let remote_px = remote.map_or(0, |icon| icon.width(d) + gap);
+        [(marker, remote), (marker, None), (None, remote)]
+            .into_iter()
+            .map(|(marker, remote)| Lead {
+                marker,
+                remote,
+                px: marker.map_or(0, |_| marker_px) + remote.map_or(0, |_| remote_px),
+            })
+            .find(|lead| span >= lead.px + lm.w)
+            .unwrap_or_default()
+    }
+}
+
+/// Paint `lead` ending one gap before `label_x`: the remote icon beside the label, the
+/// marker before it.
+fn paint_lead(
     out: &mut DisplayList,
-    marker: Marker,
+    strings: &mut Vec<String>,
+    lead: Lead,
     label_x: i32,
     bar: &BarGeom,
     colors: TabColors,
 ) {
     let d = marker_diameter(bar.label);
-    let right = label_x - marker_gap(d);
+    let gap = marker_gap(d);
+    let mut right = label_x - gap;
+    if let Some(icon) = lead.remote {
+        let left = right - icon.width(d);
+        match icon {
+            RemoteIcon::Glyph { advance } => term_render::push_text_run(
+                out,
+                strings,
+                REMOTE_GLYPH.encode_utf8(&mut [0; 4]),
+                left,
+                advance,
+                bar.label_baseline(),
+                bar.label_face(),
+                colors.fg.to_u32(),
+                colors.bg.to_u32(),
+                None,
+                bar.label,
+            ),
+            RemoteIcon::Bars => paint_bars(out, left, bar, colors.fg),
+        }
+        right = left - gap;
+    }
+    if let Some(marker) = lead.marker {
+        paint_marker(out, marker, right, bar, colors);
+    }
+}
+
+/// Paint `marker` with its right edge at `right`, centred on the strip.
+fn paint_marker(
+    out: &mut DisplayList,
+    marker: Marker,
+    right: i32,
+    bar: &BarGeom,
+    colors: TabColors,
+) {
+    let d = marker_diameter(bar.label);
     let dot = Rect {
         x: right - d,
         y: bar.y + (bar.h - d) / 2,
@@ -547,6 +647,37 @@ fn paint_marker(
             color,
         )),
     }
+}
+
+/// Paint the remote icon's fallback from `left`: three bars rising left to right,
+/// bottom-aligned in a marker's box.
+fn paint_bars(out: &mut DisplayList, left: i32, bar: &BarGeom, color: Rgb) {
+    let d = marker_diameter(bar.label);
+    let (w, gap) = bar_stroke(d);
+    let bottom = bar.y + (bar.h - d) / 2 + d;
+    for k in 0..3 {
+        let h = (d * (k + 1) + 2) / 3;
+        out.push(DrawCmd::Fill {
+            rect: Rect {
+                x: left + k * (w + gap),
+                y: bottom - h,
+                w,
+                h,
+            },
+            color: color.to_u32(),
+        });
+    }
+}
+
+/// One fallback bar's width, and the gap between two.
+fn bar_stroke(d: i32) -> (i32, i32) {
+    let w = ((d + 2) / 4).max(1);
+    (w, (w / 2).max(1))
+}
+
+fn bars_width(d: i32) -> i32 {
+    let (w, gap) = bar_stroke(d);
+    3 * w + 2 * gap
 }
 
 /// A marker dot's diameter: a little over the x-height, so a ring or a dot never reads
@@ -600,6 +731,7 @@ mod tests {
             title,
             active,
             marker: None,
+            remote: false,
         }
     }
 
@@ -616,10 +748,15 @@ mod tests {
         Fonts::new(&[METRICS.size]).expect("open fonts")
     }
 
+    /// The remote icon is the bars here unless a test asks for the glyph, so no result
+    /// depends on whether a symbols font is installed.
     fn geom(fonts: &Fonts, width_cols: usize, pad: i32) -> BarGeom {
         BarGeom {
             metrics: METRICS,
-            label: CellMetrics::from_ui(fonts, METRICS.size),
+            label: CellMetrics {
+                remote_glyph: false,
+                ..CellMetrics::from_ui(fonts, METRICS.size)
+            },
             surface_width: pad + width_cols as i32 * METRICS.w + pad,
             pad,
             y: 0,
@@ -1002,6 +1139,7 @@ mod tests {
             ascent: 12,
             descent: 4,
             lock_glyph: true,
+            remote_glyph: true,
         };
         let geom = BarGeom {
             metrics: METRICS,
@@ -1202,19 +1340,10 @@ mod tests {
         );
     }
 
-    /// Paint one inactive tab carrying `marker`, returning the label run's x and every
-    /// command other than the strip background and the label.
-    fn paint_marked(
-        fonts: &Fonts,
-        cfg: &TabBarConfig,
-        marker: Option<Marker>,
-    ) -> (i32, Vec<DrawCmd>) {
-        let marked = TabLabel {
-            title: "claude",
-            active: false,
-            marker,
-        };
-        let slots = lay(80, &[marked], cfg);
+    /// Paint one tab, returning the label run's x and every command other than the strip,
+    /// the tab's block and the label.
+    fn paint_one(fonts: &Fonts, cfg: &TabBarConfig, tab: TabLabel<'_>) -> (i32, Vec<DrawCmd>) {
+        let slots = lay(80, &[tab], cfg);
         let out = paint(fonts, &slots, cfg, 80, 0);
         let x = out
             .iter()
@@ -1225,10 +1354,43 @@ mod tests {
             .expect("a label run");
         let marks = out
             .into_iter()
-            .skip(1)
-            .filter(|c| !matches!(c, DrawCmd::Text { .. }))
+            .filter(|c| match c {
+                DrawCmd::Text { .. } => false,
+                DrawCmd::Fill { rect, .. } => rect.h != METRICS.h,
+                _ => true,
+            })
             .collect();
         (x, marks)
+    }
+
+    /// Paint one inactive tab carrying `marker`, as [`paint_one`] does.
+    fn paint_marked(
+        fonts: &Fonts,
+        cfg: &TabBarConfig,
+        marker: Option<Marker>,
+    ) -> (i32, Vec<DrawCmd>) {
+        let marked = TabLabel {
+            title: "claude",
+            active: false,
+            marker,
+            remote: false,
+        };
+        paint_one(fonts, cfg, marked)
+    }
+
+    fn rect(c: &DrawCmd) -> Rect {
+        match *c {
+            DrawCmd::Fill { rect, .. } | DrawCmd::RoundRect { rect, .. } => rect,
+            _ => panic!("not a shape: {c:?}"),
+        }
+    }
+
+    /// The fills in `fg` among `cmds`, which is how the fallback bars paint.
+    fn remote_bars(cmds: &[DrawCmd], fg: Rgb) -> Vec<Rect> {
+        cmds.iter()
+            .filter(|c| matches!(c, DrawCmd::Fill { color, .. } if *color == fg.to_u32()))
+            .map(rect)
+            .collect()
     }
 
     #[test]
@@ -1288,15 +1450,209 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_too_narrow_for_the_marker_shows_the_label_alone() {
+    fn without_the_glyph_the_remote_icon_is_three_rising_bars_on_any_tab() {
+        let cfg = TabBarConfig::default();
+        let fonts = fonts();
+        for active in [false, true] {
+            let colors = if active { cfg.active } else { cfg.inactive };
+            let tab = |remote| TabLabel {
+                title: "prod",
+                active,
+                marker: None,
+                remote,
+            };
+            let (bare_x, nothing) = paint_one(&fonts, &cfg, tab(false));
+            assert!(nothing.is_empty(), "{nothing:?}");
+
+            let (x, cmds) = paint_one(&fonts, &cfg, tab(true));
+            let bars = remote_bars(&cmds, colors.fg);
+            assert_eq!(
+                (bars.len(), cmds.len()),
+                (3, 3),
+                "active={active}: {cmds:?}"
+            );
+            for pair in bars.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                assert!(a.x + a.w < b.x, "bars stand apart, left to right: {bars:?}");
+                assert!(a.h < b.h, "and rise: {bars:?}");
+                assert_eq!(a.y + a.h, b.y + b.h, "from one baseline: {bars:?}");
+            }
+            let right = bars[2].x + bars[2].w;
+            assert!(right < x, "the icon sits clear of the label");
+            assert!(x - right < bars[2].h, "and beside it");
+            assert!(x > bare_x, "the icon and label centre together");
+        }
+    }
+
+    #[test]
+    fn the_remote_icon_is_the_symbols_font_glyph_where_a_font_has_it() {
+        let cfg = TabBarConfig::default();
+        let fonts = fonts();
+        let green = Rgb::new(0, 200, 0);
+        let mut bar = geom(&fonts, 80, 0);
+        bar.label.remote_glyph = true;
+        let face = bar.label_face();
+        for active in [false, true] {
+            let colors = if active { cfg.active } else { cfg.inactive };
+            let tab = TabLabel {
+                title: "prod",
+                active,
+                marker: Some(Marker::Dot(green)),
+                remote: true,
+            };
+            let mut out = Vec::new();
+            fill_bar(
+                &mut out,
+                &mut Vec::new(),
+                &lay(80, &[tab], &cfg),
+                &bar,
+                &cfg,
+                &fonts,
+                None,
+            );
+            let runs: Vec<_> = out
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCmd::Text {
+                        text,
+                        x,
+                        color,
+                        face,
+                        ..
+                    } => Some((text.as_str(), *x, *color, *face)),
+                    _ => None,
+                })
+                .collect();
+            let [(title, label_x, _, _), (glyph, glyph_x, ink, glyph_face)] = runs[..] else {
+                panic!("a label and the glyph: {runs:?}");
+            };
+            assert_eq!(title, "prod");
+            assert_eq!(glyph, REMOTE_GLYPH.to_string());
+            assert_eq!((ink, glyph_face), (colors.fg.to_u32(), face));
+            assert!(remote_bars(&out, colors.fg).is_empty(), "no bars beside it");
+            let marker_right = out
+                .iter()
+                .find_map(|c| match c {
+                    DrawCmd::RoundRect { rect, color, .. } if *color == green.to_u32() => {
+                        Some(rect.x + rect.w)
+                    }
+                    _ => None,
+                })
+                .expect("the marker");
+            assert!(
+                marker_right < glyph_x && glyph_x < label_x,
+                "marker, glyph, label: {marker_right} {glyph_x} {label_x}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_remote_icon_sits_between_the_marker_and_the_label_which_stays_put() {
+        let cfg = TabBarConfig::default();
+        let fonts = fonts();
+        let green = Rgb::new(0, 200, 0);
+        let tab = |marker| TabLabel {
+            title: "prod",
+            active: false,
+            marker,
+            remote: true,
+        };
+        let (icon_only_x, _) = paint_one(&fonts, &cfg, tab(None));
+
+        let mut placed = Vec::new();
+        for marker in [
+            Marker::Ring(green),
+            Marker::Dot(green),
+            Marker::Square(green),
+            Marker::Pill(green),
+        ] {
+            let (x, cmds) = paint_one(&fonts, &cfg, tab(Some(marker)));
+            let bars = remote_bars(&cmds, cfg.inactive.fg);
+            assert_eq!(bars.len(), 3, "{marker:?}: {cmds:?}");
+            let marker_right = cmds
+                .iter()
+                .map(rect)
+                .filter(|r| !bars.contains(r))
+                .map(|r| r.x + r.w)
+                .max()
+                .expect("a marker");
+            assert!(marker_right < bars[0].x, "{marker:?} leads the icon");
+            placed.push((x, bars[0].x, marker_right));
+        }
+        assert!(
+            placed.iter().all(|p| *p == placed[0]),
+            "nothing moves between states: {placed:?}"
+        );
+        assert!(placed[0].0 > icon_only_x, "all three centre together");
+    }
+
+    #[test]
+    fn a_tab_short_of_room_keeps_the_marker_over_the_remote_icon() {
+        let lm = geom(&fonts(), 80, 0).label;
+        let pill = Some(Marker::Pill(Rgb::new(9, 9, 9)));
+        let bars = Some(RemoteIcon::Bars);
+        let both = Lead::fit(pill, bars, i32::MAX, lm);
+        let marker = Lead::fit(pill, None, i32::MAX, lm);
+        let icon = Lead::fit(None, bars, i32::MAX, lm);
+        assert_eq!((both.marker, both.remote), (pill, bars));
+        assert!(icon.px < marker.px, "the icon is the narrower");
+
+        assert_eq!(Lead::fit(pill, bars, both.px + lm.w - 1, lm), marker);
+        assert_eq!(Lead::fit(pill, bars, marker.px + lm.w - 1, lm), icon);
+        assert_eq!(
+            Lead::fit(pill, bars, icon.px + lm.w - 1, lm),
+            Lead::default()
+        );
+    }
+
+    #[test]
+    fn a_tab_too_narrow_for_its_lead_shows_the_label_alone() {
         let cfg = TabBarConfig {
             min_width: 2,
             max_width: 2,
             ..TabBarConfig::default()
         };
         let fonts = fonts();
-        let (_, marks) = paint_marked(&fonts, &cfg, Some(Marker::Pill(Rgb::new(9, 9, 9))));
+        let tab = TabLabel {
+            title: "claude",
+            active: false,
+            marker: Some(Marker::Pill(Rgb::new(9, 9, 9))),
+            remote: true,
+        };
+        let (_, marks) = paint_one(&fonts, &cfg, tab);
         assert!(marks.is_empty(), "{marks:?}");
+    }
+
+    #[test]
+    fn a_lifted_tab_carries_its_remote_icon() {
+        let fonts = fonts();
+        let cfg = equal_cfg();
+        let mut slots = lay(
+            30,
+            &[label("aa", false), label("bb", true), label("cc", false)],
+            &cfg,
+        );
+        slots[1].remote = true;
+        let pitch = slots[0].cells.len() as i32 * METRICS.w;
+        let floated = slots[1].cells.start as i32 * METRICS.w - pitch / 2;
+        let out = paint_lift(
+            &fonts,
+            &slots,
+            &cfg,
+            30,
+            0,
+            Some(Lift {
+                slot: 1,
+                left: floated,
+            }),
+        );
+        let bars = remote_bars(&out, cfg.active.fg);
+        assert_eq!(bars.len(), 3, "painted once, on the floating block");
+        assert!(
+            bars.iter()
+                .all(|r| r.x >= floated && r.x + r.w <= floated + pitch),
+            "{bars:?} rides with the block at {floated}"
+        );
     }
 
     #[test]

@@ -108,6 +108,10 @@ const REFERENCE_GLYPH: char = 'M';
 /// at all: it is unexplained rather than merely absent.
 pub const LOCK_GLYPH: char = '\u{f023}';
 
+/// The remote icon on a tab whose foreground job is a remote shell client: `nf-cod-remote`,
+/// private-use like [`LOCK_GLYPH`], so [`CellMetrics::remote_glyph`] says whether it draws.
+pub const REMOTE_GLYPH: char = '\u{eb3a}';
+
 /// The colour the whole surface is filled with: the theme background, lifted a third of
 /// the way toward the foreground while the bell is ringing.
 ///
@@ -150,6 +154,8 @@ pub struct CellMetrics {
     /// the same moment, and it is re-asked whenever a font change re-measures the rest. It
     /// is read where the cursor is painted, which is exactly where the metrics already are.
     pub lock_glyph: bool,
+    /// Whether the font stack can draw [`REMOTE_GLYPH`], asked for the same reason.
+    pub remote_glyph: bool,
 }
 
 impl CellMetrics {
@@ -162,7 +168,8 @@ impl CellMetrics {
         };
         let advance = fonts.face_for(key).advance(REFERENCE_GLYPH);
         let lock_glyph = fonts.covers(key, LOCK_GLYPH);
-        Self::measure(size, fonts.metrics(size), advance, lock_glyph)
+        let remote_glyph = fonts.covers(key, REMOTE_GLYPH);
+        Self::measure(size, fonts.metrics(size), advance, lock_glyph, remote_glyph)
     }
 
     /// The vertical box for the proportional interface face at `size`: its own
@@ -176,18 +183,25 @@ impl CellMetrics {
             style: FontStyle::Regular,
         };
         let advance = fonts.face_for(key).advance('n');
-        // The chrome never draws a cursor, and lock coverage comes from the fallback
-        // chain, not this face, so it resolves the same either way. Measuring it rather
-        // than hardcoding `false` keeps the two constructors from disagreeing.
+        // The chrome never draws a cursor and the grid never draws the remote icon, and
+        // coverage comes from the fallback chain, not this face, so each resolves the same
+        // either way. Measuring both keeps the two constructors from disagreeing.
         let lock_glyph = fonts.covers(key, LOCK_GLYPH);
-        Self::measure(size, fonts.ui_metrics(size), advance, lock_glyph)
+        let remote_glyph = fonts.covers(key, REMOTE_GLYPH);
+        Self::measure(
+            size,
+            fonts.ui_metrics(size),
+            advance,
+            lock_glyph,
+            remote_glyph,
+        )
     }
 
     /// The cell box the two constructors share: the font's own vertical metrics, the
     /// given advance rounded to a whole pixel for the column pitch (a fractional pitch is
     /// what drifts a grid), and both pitches floored at one pixel so a degenerate face
     /// can never produce a zero-area cell.
-    fn measure(size: u32, m: Metrics, advance: f32, lock_glyph: bool) -> Self {
+    fn measure(size: u32, m: Metrics, advance: f32, lock_glyph: bool, remote_glyph: bool) -> Self {
         CellMetrics {
             size,
             w: (advance.round() as i32).max(1),
@@ -196,6 +210,7 @@ impl CellMetrics {
             ascent: m.ascent,
             descent: m.descent,
             lock_glyph,
+            remote_glyph,
         }
     }
 
@@ -848,6 +863,7 @@ mod tests {
         ascent: 14,
         descent: 4,
         lock_glyph: true,
+        remote_glyph: true,
     };
 
     /// A bar at rest, for the frames that are not about the scrollbar: it is out of
