@@ -14,6 +14,15 @@ use crate::render::vulkan::{Gpu, pick_memory_type};
 /// tear beats a render error, which ends the terminal.
 const ACQUIRE_WAIT_MS: core::ffi::c_int = 1000;
 
+/// The result of exporting a slot's render-done semaphore as a sync file. Both
+/// successful exports leave the semaphore unsignaled; a failed one does not.
+enum RenderFenceExport {
+    Fence(OwnedFd),
+    /// The export succeeded with fd -1: the semaphore had already signaled.
+    AlreadySignaled,
+    Failed,
+}
+
 // ---------------------------------------------------------------------------
 // Render targets.
 // ---------------------------------------------------------------------------
@@ -489,23 +498,7 @@ impl Gpu {
             unsafe { (f.create_semaphore)(d, &plain_sem, core::ptr::null(), &mut pending.acquire) },
             "vkCreateSemaphore (acquire)",
         )?;
-        let export_sem = VkExportSemaphoreCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
-            p_next: core::ptr::null(),
-            handle_types: VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-        };
-        let export_sem_info = VkSemaphoreCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-            p_next: (&export_sem as *const VkExportSemaphoreCreateInfo).cast(),
-            flags: 0,
-        };
-        // SAFETY: export_sem_info and its chain outlive the call.
-        check(
-            unsafe {
-                (f.create_semaphore)(d, &export_sem_info, core::ptr::null(), &mut pending.release)
-            },
-            "vkCreateSemaphore (release)",
-        )?;
+        pending.release = self.create_release_semaphore()?;
 
         let cmd_info = VkCommandBufferAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -792,13 +785,64 @@ impl Gpu {
         )
     }
 
+    /// Create an exportable binary semaphore for a swap slot's render-done signal.
+    fn create_release_semaphore(&self) -> Result<VkSemaphore> {
+        let export_sem = VkExportSemaphoreCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+            p_next: core::ptr::null(),
+            handle_types: VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        let export_sem_info = VkSemaphoreCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            p_next: (&export_sem as *const VkExportSemaphoreCreateInfo).cast(),
+            flags: 0,
+        };
+        let mut sem: VkSemaphore = 0;
+        // SAFETY: export_sem_info and its chain outlive the call.
+        check(
+            unsafe {
+                (self.fns.create_semaphore)(
+                    self.device.raw,
+                    &export_sem_info,
+                    core::ptr::null(),
+                    &mut sem,
+                )
+            },
+            "vkCreateSemaphore (release)",
+        )?;
+        Ok(sem)
+    }
+
+    /// Replace img.release with a fresh semaphore after a failed export, which leaves
+    /// it signaled; the next submit signaling it again would violate
+    /// VUID-vkQueueSubmit-pSignalSemaphores-00067. Call only after wait_fence.
+    fn recreate_release_semaphore(&self, img: &mut GpuImage) -> Result<()> {
+        let fresh = self.create_release_semaphore()?;
+        let old = core::mem::replace(&mut img.release, fresh);
+        // SAFETY: wait_fence completed the submission that signaled old, so no queue
+        // operation references it.
+        unsafe { (self.fns.destroy_semaphore)(self.device.raw, old, core::ptr::null()) };
+        Ok(())
+    }
+
     /// Submit under the implicit-sync bridge: after the submit, the render-done
     /// fence rides the dmabuf so the compositor waits for it. If the bridge is
     /// unavailable, wait on the CPU instead.
     fn submit_frame(&self, img: &mut GpuImage, wait_acquire: bool) -> Result<()> {
         self.submit_only(img, wait_acquire)?;
-        if !self.export_render_fence(img)? {
-            self.wait_fence(img, "vkWaitForFences (bridge fallback)")?;
+        match self.render_done_fence(img) {
+            RenderFenceExport::Fence(sync) => {
+                if !crate::platform::ffi::dmabuf_import_sync_file(img.fd(), sync.as_raw_fd())? {
+                    self.wait_fence(img, "vkWaitForFences (bridge fallback)")?;
+                }
+            }
+            RenderFenceExport::AlreadySignaled => {
+                self.wait_fence(img, "vkWaitForFences (bridge fallback)")?;
+            }
+            RenderFenceExport::Failed => {
+                self.wait_fence(img, "vkWaitForFences (bridge fallback)")?;
+                self.recreate_release_semaphore(img)?;
+            }
         }
         Ok(())
     }
@@ -813,10 +857,15 @@ impl Gpu {
         wait_acquire: bool,
     ) -> Result<Option<OwnedFd>> {
         self.submit_only(img, wait_acquire)?;
-        match self.render_done_fence(img)? {
-            Some(fd) => Ok(Some(fd)),
-            None => {
+        match self.render_done_fence(img) {
+            RenderFenceExport::Fence(fd) => Ok(Some(fd)),
+            RenderFenceExport::AlreadySignaled => {
                 self.wait_fence(img, "vkWaitForFences (explicit fallback)")?;
+                Ok(None)
+            }
+            RenderFenceExport::Failed => {
+                self.wait_fence(img, "vkWaitForFences (explicit fallback)")?;
+                self.recreate_release_semaphore(img)?;
                 Ok(None)
             }
         }
@@ -862,11 +911,8 @@ impl Gpu {
         }
     }
 
-    /// Export the just-submitted release semaphore as a sync file. `None` when
-    /// the driver cannot, or when it reports the semaphore already signalled by
-    /// returning fd -1, which the spec allows. The caller CPU-waits either way,
-    /// which returns at once in the second case.
-    fn render_done_fence(&self, img: &GpuImage) -> Result<Option<OwnedFd>> {
+    /// Export the just-submitted release semaphore as a sync file.
+    fn render_done_fence(&self, img: &GpuImage) -> RenderFenceExport {
         let info = VkSemaphoreGetFdInfoKHR {
             s_type: VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
             p_next: core::ptr::null(),
@@ -877,21 +923,14 @@ impl Gpu {
         // SAFETY: the semaphore has a pending signal from the submit above,
         // which is what a sync-fd export requires.
         let r = unsafe { (self.fns.get_semaphore_fd)(self.device.raw, &info, &mut raw) };
-        if r != VK_SUCCESS || raw < 0 {
-            return Ok(None);
+        if r != VK_SUCCESS {
+            return RenderFenceExport::Failed;
+        }
+        if raw < 0 {
+            return RenderFenceExport::AlreadySignaled;
         }
         // SAFETY: the driver handed us ownership of this sync-file fd.
-        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
-    }
-
-    /// The implicit-sync bridge's release: attach the render-done fence to the
-    /// dmabuf as its write fence so the compositor waits for it. Returns false
-    /// when the kernel or driver cannot bridge.
-    fn export_render_fence(&self, img: &GpuImage) -> Result<bool> {
-        let Some(sync) = self.render_done_fence(img)? else {
-            return Ok(false);
-        };
-        crate::platform::ffi::dmabuf_import_sync_file(img.fd(), sync.as_raw_fd())
+        RenderFenceExport::Fence(unsafe { OwnedFd::from_raw_fd(raw) })
     }
 
     /// Record `img`'s command buffer for one frame: texture uploads, the
