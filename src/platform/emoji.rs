@@ -142,13 +142,16 @@ impl EmojiFont {
             w,
             h,
             argb,
-        } = Self::composite(&placed);
+        } = Self::composite(&placed)?;
         let dst_w = ((w as f32) * scale).round().max(1.0) as i32;
         let dst_h = ((h as f32) * scale).round().max(1.0) as i32;
         let argb: Vec<u32> = resample_argb(&argb, w as u32, h as u32, dst_w, dst_h)
             .into_iter()
             .map(straight_from_premultiplied)
             .collect();
+        if argb.is_empty() {
+            return None;
+        }
         Some(ColorGlyph {
             left: (x0 as f32 * scale).round() as i32,
             top: (top as f32 * scale).round() as i32,
@@ -170,8 +173,8 @@ impl EmojiFont {
             if let Some(bitmap) = self.load_strike(g.id) {
                 // x/y are the bitmap's left and top edges relative to the pen
                 // origin and baseline.
-                let x = (pen + g.x_offset).round() as i32 + bitmap.left;
-                let y = bitmap.top + g.y_offset.round() as i32;
+                let x = ((pen + g.x_offset).round() as i32).saturating_add(bitmap.left);
+                let y = bitmap.top.saturating_add(g.y_offset.round() as i32);
                 placed.push(Placed { x, y, bitmap });
             }
             pen += g.x_advance;
@@ -182,37 +185,52 @@ impl EmojiFont {
     /// Composite the placed strikes into one premultiplied, strike-sized canvas.
     /// A single pass over the strikes finds the union box (top-left `x0`/`top`,
     /// size `w` x `h`); a second blends each strike onto the canvas with
-    /// premultiplied source-over. Only called for a non-empty placement.
-    fn composite(placed: &[Placed]) -> Composited {
-        // The union box of every placed bitmap, still in strike space, folded in
-        // one pass: x0/x1 are the horizontal extent, top/bottom the vertical.
-        let (mut x0, mut x1, mut top, mut bottom) = (i32::MAX, i32::MIN, i32::MIN, i32::MAX);
-        for p in placed {
-            x0 = x0.min(p.x);
-            x1 = x1.max(p.x + p.bitmap.width as i32);
-            top = top.max(p.y);
-            bottom = bottom.min(p.y - p.bitmap.rows as i32);
+    /// premultiplied source-over. None when the font's offsets overflow, or give an
+    /// empty canvas or one wider or taller than MAX_COMPOSITE_DIM.
+    fn composite(placed: &[Placed]) -> Option<Composited> {
+        const MAX_COMPOSITE_DIM: usize = 4096;
+        if placed.is_empty() {
+            return None;
         }
-        let (w, h) = ((x1 - x0).max(0) as usize, (top - bottom).max(0) as usize);
-        let mut argb = vec![0u32; w * h];
+        // The union box of every placed bitmap, still in strike space, folded in
+        // one pass in i64, which no pair of i32 offsets overflows.
+        let (mut x0, mut x1, mut top, mut bottom) = (i64::MAX, i64::MIN, i64::MIN, i64::MAX);
         for p in placed {
+            let px = i64::from(p.x);
+            let py = i64::from(p.y);
+            let pw = i64::try_from(p.bitmap.width).ok()?;
+            let ph = i64::try_from(p.bitmap.rows).ok()?;
+            x0 = x0.min(px);
+            x1 = x1.max(px.checked_add(pw)?);
+            top = top.max(py);
+            bottom = bottom.min(py.checked_sub(ph)?);
+        }
+        let w = usize::try_from(x1.checked_sub(x0)?).ok()?;
+        let h = usize::try_from(top.checked_sub(bottom)?).ok()?;
+        if w == 0 || h == 0 || w > MAX_COMPOSITE_DIM || h > MAX_COMPOSITE_DIM {
+            return None;
+        }
+        let mut argb = vec![0u32; w.checked_mul(h)?];
+        for p in placed {
+            let row_off = usize::try_from(top.checked_sub(i64::from(p.y))?).ok()?;
+            let col_off = usize::try_from(i64::from(p.x).checked_sub(x0)?).ok()?;
             for row in 0..p.bitmap.rows {
-                let dst_row = (top - p.y) as usize + row;
+                let dst_row = row_off.checked_add(row)?;
                 for col in 0..p.bitmap.width {
-                    let dst_col = (p.x - x0) as usize + col;
-                    let src = p.bitmap.argb[row * p.bitmap.width + col];
-                    let dst = &mut argb[dst_row * w + dst_col];
+                    let dst_col = col_off.checked_add(col)?;
+                    let src = *p.bitmap.argb.get(row * p.bitmap.width + col)?;
+                    let dst = argb.get_mut(dst_row * w + dst_col)?;
                     *dst = premultiplied_over(src, *dst);
                 }
             }
         }
-        Composited {
-            x0,
-            top,
+        Some(Composited {
+            x0: i32::try_from(x0).ok()?,
+            top: i32::try_from(top).ok()?,
             w,
             h,
             argb,
-        }
+        })
     }
 
     /// Decode one glyph's color strike into premultiplied ARGB. `None` for a
@@ -404,5 +422,38 @@ mod tests {
         // has no glyphs for it and must say so rather than render garbage.
         // (Routing filters this out anyway; the font still answers safely.)
         assert!(font.raster("e\u{301}", 32).is_none());
+    }
+
+    #[test]
+    fn composite_rejects_overflowing_and_oversized_strike_offsets() {
+        let dot = || StrikeBitmap {
+            left: 0,
+            top: 0,
+            width: 1,
+            rows: 1,
+            argb: vec![0xff_ff_00_00],
+        };
+        let huge_span = [
+            Placed {
+                x: -100_000,
+                y: 0,
+                bitmap: dot(),
+            },
+            Placed {
+                x: 100_000,
+                y: 0,
+                bitmap: dot(),
+            },
+        ];
+        assert!(EmojiFont::composite(&huge_span).is_none());
+
+        // A strike at the edge of the i32 range.
+        let i32_edge = [Placed {
+            x: i32::MAX,
+            y: i32::MIN,
+            bitmap: dot(),
+        }];
+        let c = EmojiFont::composite(&i32_edge).expect("1x1 at i32 edge must not overflow");
+        assert_eq!((c.w, c.h), (1, 1));
     }
 }

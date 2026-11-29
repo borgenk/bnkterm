@@ -31,6 +31,9 @@ pub(crate) fn straight_from_premultiplied(px: u32) -> u32 {
     (a << 24) | un(16) | un(8) | un(0)
 }
 
+/// The largest destination resample_argb allocates: 64 MiB of pixels.
+const MAX_RESAMPLE_PIXELS: usize = 4096 * 4096;
+
 /// Resample ARGB `src` (`src_w` x `src_h`) into a fresh `dst_w` x `dst_h`
 /// buffer. A downscale uses an area (box) filter, so every source pixel
 /// contributes its coverage-weighted share — a bilinear tap would read only the
@@ -38,7 +41,8 @@ pub(crate) fn straight_from_premultiplied(px: u32) -> u32 {
 /// eyes, stair-stepped edges). Upscales and 1:1 use bilinear, which is exact at
 /// 1:1 and smooth going up. A color emoji glyph is resampled to its display size
 /// once and the result cached, so this runs per (glyph, size), not per frame.
-/// Returns an empty buffer for degenerate or malformed input.
+/// Returns an empty buffer for degenerate or malformed input, and for a destination
+/// past MAX_RESAMPLE_PIXELS.
 pub(crate) fn resample_argb(
     src: &[u32],
     src_w: u32,
@@ -46,29 +50,39 @@ pub(crate) fn resample_argb(
     dst_w: i32,
     dst_h: i32,
 ) -> Vec<u32> {
-    let (sw, sh) = (src_w as i32, src_h as i32);
-    if dst_w <= 0 || dst_h <= 0 || sw <= 0 || sh <= 0 || src.len() < (sw * sh) as usize {
+    if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity((dst_w * dst_h) as usize);
-    if dst_w < sw || dst_h < sh {
+    let (sw, sh) = (src_w as usize, src_h as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let Some(src_pixels) = sw.checked_mul(sh) else {
+        return Vec::new();
+    };
+    let Some(dst_pixels) = dw.checked_mul(dh) else {
+        return Vec::new();
+    };
+    if src.len() < src_pixels || dst_pixels > MAX_RESAMPLE_PIXELS {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(dst_pixels);
+    if dw < sw || dh < sh {
         // Downscale: average each destination pixel's source footprint.
-        let (fx, fy) = (sw as f32 / dst_w as f32, sh as f32 / dst_h as f32);
-        for dy in 0..dst_h {
+        let (fx, fy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
+        for dy in 0..dh {
             let (y0, y1) = (dy as f32 * fy, (dy + 1) as f32 * fy);
-            for dx in 0..dst_w {
+            for dx in 0..dw {
                 let (x0, x1) = (dx as f32 * fx, (dx + 1) as f32 * fx);
                 out.push(sample_area(src, sw, sh, x0, x1, y0, y1));
             }
         }
         return out;
     }
-    for dy in 0..dst_h {
+    for dy in 0..dh {
         // Map each destination pixel centre back into source space; the -0.5
         // offsets sample at source pixel centres, so a 1:1 copy is exact.
-        let sy = (dy as f32 + 0.5) * sh as f32 / dst_h as f32 - 0.5;
-        for dx in 0..dst_w {
-            let sx = (dx as f32 + 0.5) * sw as f32 / dst_w as f32 - 0.5;
+        let sy = (dy as f32 + 0.5) * sh as f32 / dh as f32 - 0.5;
+        for dx in 0..dw {
+            let sx = (dx as f32 + 0.5) * sw as f32 / dw as f32 - 0.5;
             out.push(sample_bilinear(src, sw, sh, sx, sy));
         }
     }
@@ -82,17 +96,19 @@ pub(crate) fn resample_argb(
 /// Each channel, alpha included, is averaged independently; the caller keeps
 /// color meaningful under a varying alpha by passing premultiplied pixels
 /// where that matters (the emoji path does).
-fn sample_area(src: &[u32], w: i32, h: i32, x0: f32, x1: f32, y0: f32, y1: f32) -> u32 {
+fn sample_area(src: &[u32], w: usize, h: usize, x0: f32, x1: f32, y0: f32, y1: f32) -> u32 {
     let mut acc = [0.0f32; 4];
     let mut total = 0.0f32;
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
     let mut y = y0.floor();
     while y < y1 {
         let weight_y = (y + 1.0).min(y1) - y.max(y0);
-        let row = (y as i32).clamp(0, h - 1) * w;
+        let row = clamp_coord(y, max_y) * w;
         let mut x = x0.floor();
         while x < x1 {
             let weight = weight_y * ((x + 1.0).min(x1) - x.max(x0));
-            let px = src[(row + (x as i32).clamp(0, w - 1)) as usize];
+            let px = src.get(row + clamp_coord(x, max_x)).copied().unwrap_or(0);
             for (i, a) in acc.iter_mut().enumerate() {
                 *a += ((px >> (i * 8)) & 0xff) as f32 * weight;
             }
@@ -116,17 +132,18 @@ fn sample_area(src: &[u32], w: i32, h: i32, x0: f32, x1: f32, y0: f32, y1: f32) 
 /// interpolated independently across the four nearest texels. Used for upscales
 /// and 1:1 only; downscales go through [`sample_area`], which averages instead
 /// of skipping source pixels.
-fn sample_bilinear(src: &[u32], w: i32, h: i32, fx: f32, fy: f32) -> u32 {
+fn sample_bilinear(src: &[u32], w: usize, h: usize, fx: f32, fy: f32) -> u32 {
     let (x0f, y0f) = (fx.floor(), fy.floor());
     let (tx, ty) = (fx - x0f, fy - y0f);
-    let (xi, yi) = (x0f as i32, y0f as i32);
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
     // Clamp each corner independently, so a coordinate past an edge folds both
     // texels onto the edge pixel (no wrap, no out-of-range index).
-    let x0 = xi.clamp(0, w - 1);
-    let x1 = (xi + 1).clamp(0, w - 1);
-    let y0 = yi.clamp(0, h - 1);
-    let y1 = (yi + 1).clamp(0, h - 1);
-    let at = |x: i32, y: i32| src[(y * w + x) as usize];
+    let x0 = clamp_coord(x0f, max_x);
+    let x1 = clamp_coord(x0f + 1.0, max_x);
+    let y0 = clamp_coord(y0f, max_y);
+    let y1 = clamp_coord(y0f + 1.0, max_y);
+    let at = |x: usize, y: usize| src.get(y * w + x).copied().unwrap_or(0);
     let (c00, c10, c01, c11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
     let mut out = 0u32;
     for shift in [0, 8, 16, 24] {
@@ -137,6 +154,15 @@ fn sample_bilinear(src: &[u32], w: i32, h: i32, fx: f32, fy: f32) -> u32 {
         out |= v << shift;
     }
     out
+}
+
+/// Clamp a float pixel coordinate to 0..=max.
+fn clamp_coord(v: f32, max: usize) -> usize {
+    if v <= 0.0 || !v.is_finite() {
+        0
+    } else {
+        (v as usize).min(max)
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +235,16 @@ mod tests {
         assert!(
             resample_argb(&[0xff_ff_00_00], 1, 1, 0, 4).is_empty(),
             "zero dst"
+        );
+        // A source size the one pixel given cannot hold, and a destination one row
+        // past MAX_RESAMPLE_PIXELS.
+        assert!(
+            resample_argb(&[0xff_ff_00_00], 65536, 65536, 1, 1).is_empty(),
+            "src_w * src_h past the source"
+        );
+        assert!(
+            resample_argb(&[0xff_ff_00_00], 1, 1, 4096, 4097).is_empty(),
+            "dst_w * dst_h past the cap"
         );
     }
 
