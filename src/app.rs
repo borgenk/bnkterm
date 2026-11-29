@@ -723,11 +723,15 @@ impl State {
         self.create_buffers()?;
         self.init_explicit_sync();
 
-        // Empty commit to get the initial configure; the loop draws once
-        // `configured` is set.
+        // Empty commit to get the initial configure; the loop draws once configured
+        // is set. A close that arrives first ends the wait, because every event after
+        // it is dropped.
         self.conn
             .request(self.objects.surface, wl_surface::COMMIT, &[]);
-        self.run_until(|s| s.configured)?;
+        self.run_until(|s| s.configured || s.closed)?;
+        if self.closed {
+            return Ok(());
+        }
 
         // Now that the window has its granted size, spawn the shell on a PTY
         // sized to the grid. Demo mode skips this and shows its static screen.

@@ -45,7 +45,7 @@ impl State {
     pub(super) fn roundtrip(&mut self) -> Result<()> {
         let callback = self.create(protocol::WL_DISPLAY, wl_display::SYNC);
         self.pending_sync = Some(callback);
-        self.run_until(|s| s.pending_sync.is_none())
+        self.run_until(|s| s.pending_sync.is_none() || s.closed)
     }
 
     pub(super) fn handle(&mut self, msg: &Message) -> Result<()> {
