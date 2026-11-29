@@ -27,8 +27,8 @@ use crate::platform::ffi;
 use crate::platform::geom::Rect;
 use crate::platform::protocol::{
     self, wl_buffer, wl_display, wl_surface, wp_linux_drm_syncobj_manager_v1,
-    wp_linux_drm_syncobj_surface_v1, wp_viewport, xdg_surface, zwp_linux_buffer_params_v1,
-    zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
+    wp_linux_drm_syncobj_surface_v1, wp_linux_drm_syncobj_timeline_v1, wp_viewport, xdg_surface,
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use crate::platform::wire::{Arg, Reader};
 use crate::render::display;
@@ -49,6 +49,24 @@ const BUFFER_RELEASE_WAIT_MS: core::ffi::c_int = 32;
 /// already wedged, and bounded memory beats an unbounded leak). ~8 resizes' worth.
 const MAX_RETIRED_IMAGES: usize = 16;
 
+/// How a retired swap image learns that the compositor has finished reading it. Under
+/// explicit sync wl_buffer.release plays no part, because the protocol leaves its
+/// delivery undefined there.
+enum RetireWait {
+    /// Implicit sync: freed when its wl_buffer.release arrives.
+    Implicit,
+    /// The compositor's release fence: freed once it signals.
+    Fence(OwnedFd),
+    /// A release point with no fence yet, on a release timeline the retired buffer
+    /// keeps to itself. The slot's next buffer publishes on a fresh one, because a
+    /// fence at any later point of a timeline also releases every earlier point.
+    Held { syncobj: u32, point: u64 },
+    /// A release point on the timeline the slot kept when no fresh one could be made.
+    /// The slot's next buffer publishes later points there, so no signal tells this
+    /// buffer's release apart, and only the retired cap frees it.
+    Untracked,
+}
+
 /// A swap image retired by a resize while the compositor may still be reading its wl_buffer.
 /// Freeing it then is a GPU use-after-free — the intermittent crash a rapid resize raced
 /// into — so it waits here until the release is observed and is destroyed only then. See
@@ -58,9 +76,7 @@ struct RetiredImage {
     /// The wl_buffer this image backed, kept alive so the compositor can still signal its
     /// `wl_buffer.release`; destroyed together with the image when reaped.
     buffer: u32,
-    /// Explicit-sync release fence to poll (signalled means released), or `None` on the
-    /// implicit path, where the `wl_buffer.release` event is the only release signal.
-    fence: Option<OwnedFd>,
+    wait: RetireWait,
 }
 
 /// Client-owned explicit-sync state (`linux-drm-syncobj-v1`), negotiated over a
@@ -165,6 +181,50 @@ impl ExplicitSync {
         } else {
             Ok(SlotRelease::Held)
         }
+    }
+
+    /// The point last published for buffer slot idx, if any.
+    fn slot_point(&self, idx: usize) -> Option<u64> {
+        self.release.get(idx)?.point
+    }
+
+    /// Give buffer slot idx the release timeline syncobj, shared with the compositor
+    /// as timeline, and return the one it replaces.
+    fn replace_release(
+        &mut self,
+        idx: usize,
+        syncobj: u32,
+        timeline: u32,
+    ) -> Option<ReleaseTimeline> {
+        let fresh = ReleaseTimeline {
+            syncobj,
+            timeline,
+            point: None,
+            waking: None,
+        };
+        Some(std::mem::replace(self.release.get_mut(idx)?, fresh))
+    }
+
+    /// The release fence at point of a retired release timeline, or None while the
+    /// compositor still holds that point.
+    fn point_fence(&self, syncobj: u32, point: u64) -> Result<Option<OwnedFd>> {
+        let drm = self.drm.as_raw_fd();
+        if !ffi::drm_syncobj_point_available(drm, syncobj, point)? {
+            return Ok(None);
+        }
+        Ok(Some(ffi::drm_syncobj_point_to_sync_file(
+            drm,
+            syncobj,
+            point,
+            self.scratch,
+        )?))
+    }
+
+    /// Drop this end's handle to a retired release timeline. The compositor holds its
+    /// own, so a point it has yet to signal stays valid.
+    fn destroy_syncobj(&self, syncobj: u32) {
+        // Fails only for a handle this fd does not hold, which leaves nothing to free.
+        let _ = ffi::drm_syncobj_destroy(self.drm.as_raw_fd(), syncobj);
     }
 
     /// The fence a render into buffer `idx` waits on: the compositor's release of
@@ -276,9 +336,9 @@ impl ExplicitSync {
 
     /// Forget every buffer's published release point (the buffers they named are
     /// gone, e.g. after a resize), so the next use of each slot waits on nothing.
-    /// A registration still pending on a forgotten point stays: the slot's next
-    /// buffer publishes later points on the same timeline, and their release fires
-    /// it too.
+    /// A registration still pending on a forgotten point stays. On a slot that kept its
+    /// timeline, the next buffer's later points fire it; on one a retired buffer took
+    /// the timeline from, it fires at that buffer's release, a spurious wake at worst.
     fn forget_buffers(&mut self) {
         for slot in &mut self.release {
             slot.point = None;
@@ -306,10 +366,8 @@ pub(super) struct GpuPresentation {
     pub(super) syncobj_manager: Option<u32>,
     pub(super) explicit_sync: Option<ExplicitSync>,
     pub(super) buffers: [u32; 2],
-    /// Whether the compositor holds each buffer, as `wl_buffer.release` reports it.
-    /// It picks the slot on the implicit path only; under explicit sync the release
-    /// points do, and this is consulted only when a resize frees a buffer whose
-    /// release point has no fence yet.
+    /// Whether the compositor holds each buffer, as wl_buffer.release reports it. Read
+    /// on the implicit path only; under explicit sync the release points decide.
     pub(super) busy: [bool; 2],
     /// Images a resize retired that the compositor may still be reading, awaiting their
     /// release before they are freed (see [`RetiredImage`]).
@@ -560,35 +618,103 @@ impl State {
         let busy = self.presentation.busy;
         for (idx, image) in images.into_iter().enumerate() {
             let buffer = buffers.get(idx).copied().unwrap_or(0);
-            // The compositor's "done reading" signal: the explicit-sync release fence when we
-            // have one, else the busy flag the `wl_buffer.release` event clears.
-            let fence = self.presentation.explicit_sync.as_ref().and_then(|es| {
-                match es.slot_release(idx) {
-                    Ok(SlotRelease::Released) => es.release_fence(idx).ok().flatten(),
-                    _ => None,
-                }
-            });
-            let released = match &fence {
-                Some(f) => ffi::wait_sync_file(f.as_raw_fd(), BUFFER_RELEASE_WAIT_MS),
-                None => buffer == 0 || !busy.get(idx).copied().unwrap_or(false),
-            };
-            if released {
-                if buffer != 0 {
-                    self.conn.request(buffer, wl_buffer::DESTROY, &[]);
-                }
-                if let Some(gpu) = &self.presentation.backend {
-                    gpu.destroy_target(image);
-                }
+            let wait = if self.presentation.explicit_sync.is_some() {
+                self.explicit_retire_wait(idx)
+            } else if buffer == 0 || !busy.get(idx).copied().unwrap_or(false) {
+                None
             } else {
-                self.presentation.retired.push(RetiredImage {
-                    image,
-                    buffer,
-                    fence,
-                });
+                Some(RetireWait::Implicit)
+            };
+            match wait {
+                None => {
+                    if buffer != 0 {
+                        self.conn.request(buffer, wl_buffer::DESTROY, &[]);
+                    }
+                    if let Some(gpu) = &self.presentation.backend {
+                        gpu.destroy_target(image);
+                    }
+                }
+                Some(wait) => {
+                    self.presentation.retired.push(RetiredImage {
+                        image,
+                        buffer,
+                        wait,
+                    });
+                }
             }
         }
         self.enforce_retired_cap();
         self.attach_buffers()
+    }
+
+    /// What the buffer in slot idx must wait for before a resize frees it under explicit
+    /// sync, or None when it can go now: the slot never took a frame, or its release
+    /// fence signals within the short wait. A slot still held keeps its release
+    /// timeline for the retired buffer and gets a fresh one. When no fresh one can be
+    /// made, the slot keeps its timeline and the retired buffer waits for the retired
+    /// cap, so the resize still completes.
+    fn explicit_retire_wait(&mut self, idx: usize) -> Option<RetireWait> {
+        let es = self.presentation.explicit_sync.as_ref()?;
+        match es.slot_release(idx) {
+            Ok(SlotRelease::Unused) => return None,
+            Ok(SlotRelease::Released) => {
+                if let Ok(Some(fence)) = es.release_fence(idx) {
+                    let released = ffi::wait_sync_file(fence.as_raw_fd(), BUFFER_RELEASE_WAIT_MS);
+                    return (!released).then_some(RetireWait::Fence(fence));
+                }
+            }
+            Ok(SlotRelease::Held) | Err(_) => {}
+        }
+        let point = es.slot_point(idx)?;
+        match self.renew_release_timeline(idx) {
+            Ok(old) => {
+                // Points already set on the timeline stay set, so only this end's object
+                // goes.
+                self.conn
+                    .request(old.timeline, wp_linux_drm_syncobj_timeline_v1::DESTROY, &[]);
+                Some(RetireWait::Held {
+                    syncobj: old.syncobj,
+                    point,
+                })
+            }
+            Err(e) => {
+                if self.verbosity.verbose() {
+                    eprintln!(
+                        "bnkterm: no fresh release timeline, so a retired buffer waits for the retired-image cap: {e}"
+                    );
+                }
+                Some(RetireWait::Untracked)
+            }
+        }
+    }
+
+    /// Give buffer slot idx a fresh release timeline, shared with the compositor, and
+    /// return the one it replaces.
+    fn renew_release_timeline(&mut self, idx: usize) -> Result<ReleaseTimeline> {
+        let drm = self
+            .presentation
+            .explicit_sync
+            .as_ref()
+            .map(|es| es.drm.as_raw_fd())
+            .ok_or_else(|| Error::msg("a release timeline without explicit sync"))?;
+        let manager = self
+            .presentation
+            .syncobj_manager
+            .ok_or_else(|| Error::msg("explicit sync without wp_linux_drm_syncobj_manager_v1"))?;
+        let syncobj = ffi::drm_syncobj_create(drm, false)?;
+        let replaced = self
+            .import_timeline(manager, drm, syncobj)
+            .and_then(|timeline| {
+                self.presentation
+                    .explicit_sync
+                    .as_mut()
+                    .and_then(|es| es.replace_release(idx, syncobj, timeline))
+                    .ok_or_else(|| Error::msg(format!("no buffer slot {idx}")))
+            });
+        if replaced.is_err() {
+            let _ = ffi::drm_syncobj_destroy(drm, syncobj);
+        }
+        replaced
     }
 
     /// Wrap each slot's target in a wl_buffer via `zwp_linux_buffer_params_v1`
@@ -646,17 +772,33 @@ impl State {
         Ok(())
     }
 
-    /// Free every retired image whose buffer the compositor has finished with: an explicit
-    /// release fence that now polls signalled (a zero timeout — a poll, never a wait). Implicit
-    /// entries carry no fence and are reaped by [`Self::release_retired`] on their
-    /// `wl_buffer.release` instead. Cheap and a no-op when the list is empty, so the frame path
-    /// can call it every frame.
+    /// Free every retired image whose buffer the compositor has finished with: its release
+    /// fence, or the fence its held point has since received, polls signaled (a zero
+    /// timeout, never a wait). Implicit entries are freed by release_retired on their
+    /// wl_buffer.release instead, and untracked ones only by the retired cap. Cheap and a
+    /// no-op when the list is empty, so the frame path can call it every frame.
     pub(super) fn reap_retired(&mut self) {
         let mut idx = 0;
-        while idx < self.presentation.retired.len() {
-            let released = match &self.presentation.retired[idx].fence {
-                Some(f) => ffi::wait_sync_file(f.as_raw_fd(), 0),
-                None => false,
+        while let Some(retired) = self.presentation.retired.get_mut(idx) {
+            let released = match &retired.wait {
+                RetireWait::Implicit | RetireWait::Untracked => false,
+                RetireWait::Fence(f) => ffi::wait_sync_file(f.as_raw_fd(), 0),
+                &RetireWait::Held { syncobj, point } => {
+                    let es = self.presentation.explicit_sync.as_ref();
+                    match es.and_then(|es| es.point_fence(syncobj, point).ok().flatten()) {
+                        Some(f) if ffi::wait_sync_file(f.as_raw_fd(), 0) => true,
+                        // Not signaled yet. Waiting on the fence needs the timeline no
+                        // more.
+                        Some(f) => {
+                            if let Some(es) = es {
+                                es.destroy_syncobj(syncobj);
+                            }
+                            retired.wait = RetireWait::Fence(f);
+                            false
+                        }
+                        None => false,
+                    }
+                }
             };
             if released {
                 let r = self.presentation.retired.swap_remove(idx);
@@ -667,16 +809,15 @@ impl State {
         }
     }
 
-    /// A `wl_buffer.release` arrived for a retired buffer (one a resize dropped from the active
-    /// slots): the compositor is definitively done with it, so free its image now. Returns
-    /// whether a retired entry matched. This is the only release signal on the implicit path,
-    /// and a belt-and-suspenders one under explicit sync.
+    /// A wl_buffer.release arrived for a retired buffer (one a resize dropped from the active
+    /// slots): on the implicit path the compositor is definitively done with it, so free its
+    /// image now. Explicit-sync entries wait for their release point instead.
     pub(super) fn release_retired(&mut self, buffer: u32) {
         if let Some(pos) = self
             .presentation
             .retired
             .iter()
-            .position(|r| r.buffer == buffer)
+            .position(|r| r.buffer == buffer && matches!(r.wait, RetireWait::Implicit))
         {
             let r = self.presentation.retired.swap_remove(pos);
             self.free_retired(r);
@@ -689,6 +830,11 @@ impl State {
         if r.buffer != 0 {
             self.conn.request(r.buffer, wl_buffer::DESTROY, &[]);
         }
+        if let RetireWait::Held { syncobj, .. } = r.wait
+            && let Some(es) = &self.presentation.explicit_sync
+        {
+            es.destroy_syncobj(syncobj);
+        }
         if let Some(gpu) = &self.presentation.backend {
             gpu.destroy_target(r.image);
         }
@@ -697,6 +843,7 @@ impl State {
     /// Backstop for a compositor that never signals a release: keep the retired list bounded by
     /// force-freeing the oldest past the cap. Reaching it means releases are not arriving at
     /// all (the app is already wedged), where bounded memory beats an unbounded image leak.
+    /// It is also the only way out for an untracked entry.
     fn enforce_retired_cap(&mut self) {
         while self.presentation.retired.len() > MAX_RETIRED_IMAGES {
             if self.verbosity.verbose() {
@@ -1353,6 +1500,46 @@ mod tests {
         ffi::drm_syncobj_signal_point(es.drm.as_raw_fd(), slot.syncobj, point, es.signalled)
             .expect("signal the release point");
         assert!(woken(&es), "the new buffer's release wakes the loop");
+    }
+
+    /// A resize retires buffer 0 while the compositor still holds it, and the buffer
+    /// that replaces it in the slot is released first, which the protocol allows. The
+    /// retired buffer must stay held until its own point signals.
+    #[test]
+    fn a_retired_buffer_is_not_released_by_the_buffer_that_replaced_it() {
+        let Some(mut es) = explicit_sync("the retired release timeline test") else {
+            return;
+        };
+        let (stream, _compositor) = UnixStream::pair().expect("socketpair");
+        let mut conn = Connection::from_stream(stream);
+        let drm = es.drm.as_raw_fd();
+
+        es.publish(&mut conn, None, 0)
+            .expect("frame into the old buffer");
+        assert!(matches!(es.slot_release(0), Ok(SlotRelease::Held)));
+        let fresh = ffi::drm_syncobj_create(drm, false).expect("a fresh release timeline");
+        let old = es.replace_release(0, fresh, 0).expect("slot 0");
+        let point = old.point.expect("the old buffer's release point");
+        es.forget_buffers();
+
+        es.publish(&mut conn, None, 0)
+            .expect("frame into the new buffer");
+        let new_point = es.release[0].point.expect("the new buffer's release point");
+        ffi::drm_syncobj_signal_point(drm, es.release[0].syncobj, new_point, es.signalled)
+            .expect("the compositor releases the new buffer");
+        assert!(
+            es.point_fence(old.syncobj, point).expect("poll").is_none(),
+            "the new buffer's release reported the retired one released"
+        );
+
+        ffi::drm_syncobj_signal_point(drm, old.syncobj, point, es.signalled)
+            .expect("the compositor releases the old buffer");
+        let fence = es
+            .point_fence(old.syncobj, point)
+            .expect("poll")
+            .expect("a released point has a fence");
+        assert!(ffi::wait_sync_file(fence.as_raw_fd(), 0));
+        es.destroy_syncobj(old.syncobj);
     }
 
     #[test]

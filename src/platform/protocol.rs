@@ -295,6 +295,11 @@ pub mod wp_linux_drm_syncobj_manager_v1 {
     pub const IMPORT_TIMELINE: u16 = 2;
 }
 
+pub mod wp_linux_drm_syncobj_timeline_v1 {
+    /// Destroy the timeline object. Points already set on it stay set.
+    pub const DESTROY: u16 = 0;
+}
+
 pub mod wp_linux_drm_syncobj_surface_v1 {
     /// The buffer in this commit must not be read until this timeline point
     /// signals: the `timeline` object, then the u64 point as `hi`, `lo`.

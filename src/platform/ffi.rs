@@ -848,6 +848,13 @@ struct DrmSyncobjCreate {
     flags: u32,
 }
 
+/// struct drm_syncobj_destroy.
+#[repr(C)]
+struct DrmSyncobjDestroy {
+    handle: u32,
+    pad: u32,
+}
+
 /// `struct drm_syncobj_handle`: trades a syncobj `handle` for a shareable `fd`
 /// (export) or the reverse. This machine's `drm.h` carries the timeline `point`
 /// field, so the struct is 24 bytes, not the classic 16; [`drm_iowr`] takes the
@@ -927,6 +934,7 @@ const fn drm_iowr(nr: u32, size: usize) -> c_ulong {
 }
 
 const DRM_IOCTL_SYNCOBJ_CREATE: c_ulong = drm_iowr(0xBF, mem::size_of::<DrmSyncobjCreate>());
+const DRM_IOCTL_SYNCOBJ_DESTROY: c_ulong = drm_iowr(0xC0, mem::size_of::<DrmSyncobjDestroy>());
 const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: c_ulong = drm_iowr(0xC1, mem::size_of::<DrmSyncobjHandle>());
 const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: c_ulong = drm_iowr(0xC2, mem::size_of::<DrmSyncobjHandle>());
 const DRM_IOCTL_SYNCOBJ_TRANSFER: c_ulong = drm_iowr(0xCC, mem::size_of::<DrmSyncobjTransfer>());
@@ -965,6 +973,17 @@ pub fn drm_syncobj_create(drm: RawFd, signaled: bool) -> Result<u32> {
         "DRM_IOCTL_SYNCOBJ_CREATE",
     )?;
     Ok(arg.handle)
+}
+
+/// Release this fd's handle to a DRM sync object. Another process that imported it
+/// keeps its own.
+pub fn drm_syncobj_destroy(drm: RawFd, handle: u32) -> Result<()> {
+    let mut arg = DrmSyncobjDestroy { handle, pad: 0 };
+    // SAFETY: arg is a live, correctly laid out drm_syncobj_destroy.
+    ok_or_errno(
+        unsafe { ioctl(drm, DRM_IOCTL_SYNCOBJ_DESTROY, &mut arg) },
+        "DRM_IOCTL_SYNCOBJ_DESTROY",
+    )
 }
 
 /// Import `sync_file` as the fence at `handle`'s point 0 (a binary syncobj).
@@ -1481,6 +1500,7 @@ mod tests {
     #[test]
     fn drm_syncobj_ioctl_numbers_match_the_abi() {
         assert_eq!(mem::size_of::<DrmSyncobjCreate>(), 8);
+        assert_eq!(mem::size_of::<DrmSyncobjDestroy>(), 8);
         assert_eq!(mem::size_of::<DrmSyncobjHandle>(), 24);
         assert_eq!(mem::size_of::<DrmSyncobjTransfer>(), 32);
         assert_eq!(mem::size_of::<DrmSyncobjTimelineWait>(), 48);
@@ -1488,6 +1508,7 @@ mod tests {
         assert_eq!(mem::size_of::<DrmSyncobjEventfd>(), 24);
         assert_eq!(mem::offset_of!(DrmSyncobjEventfd, fd), 16);
         assert_eq!(DRM_IOCTL_SYNCOBJ_CREATE, 0xC008_64BF);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_DESTROY, 0xC008_64C0);
         assert_eq!(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, 0xC018_64C1);
         assert_eq!(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, 0xC018_64C2);
         assert_eq!(DRM_IOCTL_SYNCOBJ_TRANSFER, 0xC020_64CC);
