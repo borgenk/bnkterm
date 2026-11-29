@@ -15,7 +15,7 @@
 // The grid's shared vocabulary: the types in `grid/mod.rs` and the imports it makes.
 // `Screen`'s operations are split across these sibling modules, so each one works on
 // the same definitions rather than re-importing them piecemeal.
-use crate::grid::buffer::{Charsets, Cursor, Pen, Saved};
+use crate::grid::buffer::{Charsets, Cursor, MAX_COMBINING_PER_CELL, Pen, Saved};
 use crate::grid::*;
 
 impl Screen {
@@ -109,9 +109,49 @@ impl Screen {
         let Some(c) = self.last_printed else {
             return;
         };
-        for _ in 0..n {
+        for _ in 0..self.repeat_count(c, n) {
             self.print(c);
         }
+    }
+
+    /// How many prints of c leave the screen and cursor where n prints would, which
+    /// bounds one REP to a few screenfuls of work. Printing c over and over repeats with
+    /// a period of one line's worth of prints. From any start, 2 * rows + 1 lines' worth
+    /// reaches the bottom row and then scrolls every row written in place out of view
+    /// (a wide c on an odd width leaves the last column of those rows as it was); past
+    /// that, each line's worth only scrolls one more row of c into history, so whole
+    /// lines are dropped. Scrollback gets fewer lines.
+    fn repeat_count(&self, c: char, n: usize) -> usize {
+        let b = self.active();
+        let cw = usize::from(crate::width::width(c));
+        let mut per_line = match cw {
+            0 => return n.min(MAX_COMBINING_PER_CELL),
+            cw => (b.cols / cw).max(1),
+        };
+        if self.grapheme_clustering {
+            let mut joins = grapheme::BreakState::default();
+            joins.breaks_before(c);
+            if !joins.breaks_before(c) {
+                if !joins.breaks_before(c) {
+                    // Every copy joins the cell of the one before it, and a cell takes
+                    // a bounded number of marks. One more covers a first copy that
+                    // starts a cell of its own, when the cluster before it has ended.
+                    return n.min(MAX_COMBINING_PER_CELL + 1);
+                }
+                // Copies pair up (regional indicators): a pair takes two columns where
+                // it fits and one in the last column.
+                per_line = b.cols + b.cols % 2;
+            }
+        }
+        let settled = b
+            .rows
+            .saturating_mul(2)
+            .saturating_add(1)
+            .saturating_mul(per_line);
+        if n <= settled {
+            return n;
+        }
+        settled + (n - settled) % per_line
     }
 
     /// CBT: move back `n` tab stops, stopping at column 0. The mirror of [`tab`](Self::tab).

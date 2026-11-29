@@ -356,6 +356,15 @@ impl Screen {
     #[inline(never)]
     fn grow_cluster(&mut self, anchor: ClusterAnchor, c: char) {
         let (row, col) = (anchor.row, anchor.col);
+        // A full cell takes no more marks, so return before building its cluster text.
+        if self
+            .active_mut()
+            .lines
+            .get_mut(row)
+            .is_none_or(|r| r.marks_full(col))
+        {
+            return;
+        }
         let cols = self.active().cols;
         let was = self.cluster_text(row, col);
         let before = crate::width::cluster_width(&was);
@@ -391,7 +400,12 @@ impl Screen {
             col,
             after: (cursor.row, cursor.col),
         });
-        self.last_printed = Some(c);
+        // REP repeats a scalar that joined a cluster like any printed character. A
+        // zero-width one leaves what REP repeats as it was, as xterm does for a mark it
+        // attaches, so REP after it repeats the base without the mark.
+        if width(c) > 0 {
+            self.last_printed = Some(c);
+        }
     }
 
     /// The full text of the cluster in a cell: its base rune and every mark that has
@@ -409,7 +423,9 @@ impl Screen {
 
     /// Attach a zero-width combining mark to the base cell to the left of where
     /// the next glyph would land, composing onto a wide glyph's leader (not its
-    /// spacer). Dropped only when there is no cell to attach to (column 0).
+    /// spacer). Dropped only when there is no cell to attach to (column 0). An
+    /// attached mark leaves what REP repeats as it was, so REP after it repeats the
+    /// base without the mark, as xterm does. A dropped one leaves nothing to repeat.
     fn put_combining(&mut self, mark: char) {
         let cols = self.active().cols;
         let cur = self.active().cursor;
@@ -418,6 +434,7 @@ impl Screen {
         } else if cur.col > 0 {
             (cur.row, cur.col - 1)
         } else {
+            self.last_printed = None;
             return;
         };
         if self.active().cell(row, col).is_wide_spacer() && col > 0 {

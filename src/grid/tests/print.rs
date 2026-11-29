@@ -333,6 +333,102 @@ fn rep_repeats_the_last_character_and_nothing_else() {
 }
 
 #[test]
+fn rep_leaves_the_screen_and_cursor_where_printing_each_character_would() {
+    // (cols, rows, setup before the repeated character, the character)
+    let cases: [(usize, usize, &str, char); 11] = [
+        (8, 4, "", 'a'),
+        (8, 4, "\x1b[4;1Hxxxx", 'a'),
+        (7, 4, "", '中'),
+        // A wide character that wraps leaves the last column as it was.
+        (7, 4, "\x1b#8\x1b[H", '中'),
+        (8, 6, "xxxxxxxx\x1b[2;4r\x1b[3;3H", 'a'),
+        (8, 4, "\x1b[?7l\x1b[2;5H", 'a'),
+        (8, 4, "xxxxxxxxxxxx\x1b[4h\x1b[1;3H", 'a'),
+        // Under ?2027, regional indicators pair into flags, and a skin tone modifier
+        // joins every copy before it.
+        (7, 4, "\x1b[?2027h", '\u{1F1E6}'),
+        (8, 4, "\x1b[?2027h", '\u{1F1E6}'),
+        (8, 2, "\x1b[?2027h", '\u{1F3FB}'),
+        // A wide character that joined a cluster (the rocket of an astronaut) is
+        // repeated on its own.
+        (8, 4, "\x1b[?2027h\u{1F469}\u{200D}", '\u{1F680}'),
+    ];
+    for (cols, rows, setup, c) in cases {
+        for n in [1, 7, 31, 32, 33, 39, 40, 41, 47, 48, 100, 1001, 65535] {
+            let mut rep = Screen::new(cols, rows);
+            feed(&mut rep, format!("{setup}{c}\x1b[{n}b").as_bytes());
+            let mut each = Screen::new(cols, rows);
+            let run: String = std::iter::repeat_n(c, n + 1).collect();
+            feed(&mut each, format!("{setup}{run}").as_bytes());
+            let at = format!("{cols}x{rows} {setup:?} {c:?} n={n}");
+            assert_eq!(rep.dump(), each.dump(), "{at}");
+            assert_eq!(rep.cursor(), each.cursor(), "{at}");
+            // The work is bounded by the screen, not by n.
+            assert!(rep.scrollback_len() <= 2 * rows + 2, "{at}");
+        }
+    }
+}
+
+#[test]
+fn rep_after_an_attached_mark_repeats_the_base_without_it() {
+    // Attached by the default path, and joined to a cluster under ?2027. xterm keeps
+    // the base as the character to repeat when it attaches a mark.
+    for setup in ["a\u{0301}", "\x1b[?2027ha\u{0301}"] {
+        let mut s = Screen::new(8, 4);
+        feed(&mut s, format!("{setup}\x1b[3b").as_bytes());
+        assert_eq!(s.row_string(0).trim_end(), "a\u{0301}aaa", "{setup:?}");
+        assert_eq!(s.marks_at(0, 0).count(), 1, "{setup:?}");
+        assert_eq!(s.cursor(), (0, 4), "{setup:?}");
+    }
+
+    // The repeat is the bounded run printing each copy of the base would leave, with
+    // no mark repeated along with it. Under ?2027 the first copy after a joiner joins
+    // the cluster it left open.
+    let cases = [
+        ("a\u{0301}", 'a'),
+        ("\u{4E2D}\u{0301}", '\u{4E2D}'),
+        ("\x1b[?2027ha\u{0301}", 'a'),
+        ("\x1b[?2027h\u{2600}\u{FE0F}", '\u{2600}'),
+        ("\x1b[?2027h\u{1F469}\u{200D}", '\u{1F469}'),
+    ];
+    for (setup, base) in cases {
+        for n in [1, 3, 31, 32, 33, 100, 65535] {
+            let mut rep = Screen::new(8, 4);
+            feed(&mut rep, format!("{setup}\x1b[{n}b").as_bytes());
+            let mut each = Screen::new(8, 4);
+            let run: String = std::iter::repeat_n(base, n).collect();
+            feed(&mut each, format!("{setup}{run}").as_bytes());
+            let at = format!("{setup:?} n={n}");
+            assert_eq!(rep.snapshot(), each.snapshot(), "{at}");
+            assert!(rep.scrollback_len() <= 2 * 4 + 2, "{at}");
+        }
+    }
+
+    // A mark with nothing to attach to is dropped, and leaves nothing to repeat.
+    let mut s = Screen::new(8, 4);
+    feed(&mut s, "a\x1b[2;1H\u{0301}\x1b[3b".as_bytes());
+    assert_eq!(s.row_string(1).trim_end(), "", "a dropped mark");
+}
+
+#[test]
+fn rep_of_a_character_that_joins_itself_fills_the_cell_its_first_copy_starts() {
+    // Under ?2027 every copy of a Hangul leading consonant joins the one before it.
+    // After a cursor move or a mark the first copy starts a cell of its own, and the
+    // rest fill it to the marks a cell holds, as printing each would.
+    for mid in ["", "\x1b[C", "\u{0301}"] {
+        for n in [1, 31, 32, 33, 34, 65535] {
+            let setup = format!("\x1b[?2027h\u{1100}{mid}");
+            let mut rep = Screen::new(8, 4);
+            feed(&mut rep, format!("{setup}\x1b[{n}b").as_bytes());
+            let mut each = Screen::new(8, 4);
+            let run: String = std::iter::repeat_n('\u{1100}', n).collect();
+            feed(&mut each, format!("{setup}{run}").as_bytes());
+            assert_eq!(rep.snapshot(), each.snapshot(), "{mid:?} n={n}");
+        }
+    }
+}
+
+#[test]
 fn wrap_via_parser_flags_the_row() {
     let mut s = Screen::new(3, 3);
     feed(&mut s, b"abcde");

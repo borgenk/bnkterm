@@ -415,13 +415,17 @@ impl Row {
         self.combining.iter().any(|m| m.col == col)
     }
 
+    pub(super) fn marks_full(&mut self, col: usize) -> bool {
+        self.combining.count(col) >= MAX_COMBINING_PER_CELL
+    }
+
     pub(super) fn add_mark(&mut self, col: usize, mark: char) {
         // Clamp how many marks one cell can stack. Unicode's Stream-Safe format caps a
         // grapheme at 30 combining marks; a hostile stream (Zalgo) piles on thousands,
         // which would grow this row's side table and every render string it feeds
         // without bound. Beyond the cap the extra marks are dropped: invisible clutter
         // no reader needs, and the bound keeps retained memory and render work finite.
-        if self.combining.count(col) >= MAX_COMBINING_PER_CELL {
+        if self.marks_full(col) {
             return;
         }
         self.combining.push(CombiningMark { col, ch: mark });
