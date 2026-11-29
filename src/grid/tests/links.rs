@@ -357,6 +357,54 @@ fn an_anchor_text_disguised_from_the_check_is_still_read_as_the_eye_reads_it() {
         &anchor(evil, "\x1b[8mX\x1b[28mhttps://github.com/x"),
     );
     assert_eq!(lookup_verdict(&s, 0, 6), refused, "concealed prefix");
+
+    // Punctuation in front of the scheme, and a link that is not the label's first word.
+    for text in [
+        "(https://github.com/x)",
+        "<https://github.com/x>",
+        "\"https://github.com/x\"",
+        "\u{201C}https://github.com/x\u{201D}",
+        "\u{AB}https://github.com/x\u{BB}",
+        "\u{FF08}https://github.com/x\u{FF09}",
+        "*https://github.com/x*",
+        "->https://github.com/x",
+        "-https://github.com/x",
+        "+https://github.com/x",
+        "...https://github.com/x",
+        "1.https://github.com/x",
+        "1https://github.com/x",
+        "Visit:https://github.com/x",
+        "\u{8BBF}\u{95EE}https://github.com/x",
+        "Visit https://github.com/login",
+        "docs (https://github.com/login)",
+    ] {
+        let mut s = Screen::new(60, 2);
+        feed(&mut s, &anchor(evil, text));
+        assert_eq!(lookup_verdict(&s, 0, 2), refused, "{text:?}");
+    }
+
+    // A letter at the end of a row does not hide a scheme at the start of the next,
+    // though a soft wrap runs them into one word.
+    let mut s = Screen::new(10, 3);
+    feed(&mut s, &anchor(evil, "Docs: lookhttps://github.com/x"));
+    assert_eq!(lookup_verdict(&s, 1, 3), refused, "letter in the label");
+    let mut s = Screen::new(30, 3);
+    let mut bytes = b"\x1b[1;30Hx".to_vec();
+    bytes.extend(anchor(evil, "https://github.com/x"));
+    feed(&mut s, &bytes);
+    assert_eq!(lookup_verdict(&s, 1, 3), refused, "letter printed before");
+
+    // A bracket printed before the anchor reads as one word with it.
+    let mut s = Screen::new(60, 2);
+    let mut bytes = b"(".to_vec();
+    bytes.extend(anchor(evil, "https://github.com/x"));
+    bytes.push(b')');
+    feed(&mut s, &bytes);
+    assert_eq!(
+        lookup_verdict(&s, 0, 4),
+        refused,
+        "bracket before the anchor"
+    );
 }
 
 #[test]
@@ -401,11 +449,36 @@ fn an_anchor_text_naming_its_own_target_opens() {
         ("file:///etc/hosts", "FILE:///etc/hosts"),
         ("file:///home/u/src/main.rs", "file:12:fn main"),
         ("https://github.com/x", "see https://github.com/x"),
+        ("https://github.com/x", "(https://github.com/x)"),
+        ("https://github.com/x", "1.https://github.com/x"),
+        ("https://github.com/x", "<https://github.com/x>."),
+        (
+            "https://github.com/x",
+            "\u{201C}https://github.com/x\u{201D}",
+        ),
+        (
+            "https://github.com/x",
+            "Visit:https://github.com/x, then shut down",
+        ),
+        ("https://[::1]:8080/x", "https://[::1]:8080/x"),
+        // A host with no path, ended by prose punctuation or a quote from any script.
+        ("https://github.com", "see https://github.com."),
+        ("https://github.com", "see https://github.com!"),
+        ("https://github.com", "\u{201C}https://github.com\u{201D}"),
+        ("https://github.com", "\u{300C}https://github.com\u{300D}"),
+        ("https://github.com", "\u{FF08}https://github.com\u{FF09}"),
     ] {
         let mut s = Screen::new(60, 2);
         feed(&mut s, &anchor(target, text));
         assert_eq!(lookup_verdict(&s, 0, 1), Some(Verdict::Open), "{text:?}");
     }
+
+    // A full stop printed after the anchor ends the sentence, not the host.
+    let mut s = Screen::new(60, 2);
+    let mut bytes = anchor("https://github.com", "https://github.com");
+    bytes.push(b'.');
+    feed(&mut s, &bytes);
+    assert_eq!(lookup_verdict(&s, 0, 1), Some(Verdict::Open), "stop after");
 }
 
 #[test]

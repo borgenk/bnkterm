@@ -642,19 +642,20 @@ impl Screen {
         Some((start, end))
     }
 
-    /// Whether the text of the anchor over `span` agrees with its target, already in
-    /// `probe`'s URL. The word the anchor's text starts with is read as a reader sees it:
-    /// across the anchor's edges, since the cells beside it read as one word with it,
-    /// with blank-looking cells ending it and invisible marks dropped. A word that reads
-    /// as a link ([`reads_as_link`]) must name the target's host, and one whose host
-    /// [`host::read`] refuses never agrees. Judged on every lookup rather than when the
-    /// anchor is stored, because the text is printed after the sequence that opens it and
-    /// can be overwritten.
+    /// Whether the text of the anchor over span agrees with its target, already in
+    /// probe's URL. The text is read as a reader sees it: in words that blank-looking
+    /// cells end, the first running on from before the anchor and the last past it, with
+    /// invisible marks dropped. A link may start a word or follow anything but an ASCII
+    /// letter, so a quote, a bracket, a dash, a digit, a word in another script or
+    /// "Visit:" in front of one does not hide it, while a scheme inside a longer word
+    /// (xhttps://) is no link. Every link that starts by the anchor's end must name the
+    /// target's host, and one whose host host::read refuses never agrees. Judged on
+    /// every lookup rather than when the anchor is stored, because the text is printed
+    /// after the sequence that opens it and can be overwritten.
     ///
-    /// The word is read only as far as its host, past a scheme's `//` to the first `/`,
-    /// `?` or `#`, or for eight characters when it is not a link, so an ordinary label
-    /// costs a few cells. Kept out of line, so the lookup's other paths do not pay for
-    /// its size.
+    /// Only a word's first characters are read unless they begin a link, which is read
+    /// as far as its host, so an ordinary label costs about one look at each cell. Kept
+    /// out of line, so the lookup's other paths do not pay for its size.
     #[inline(never)]
     fn label_agrees(
         &self,
@@ -662,81 +663,168 @@ impl Screen {
         probe: &mut LinkProbe,
     ) -> bool {
         let (cols, _) = self.dimensions();
-        let next = |(r, c): (usize, usize)| {
-            if c + 1 >= cols {
-                (r + 1, 0)
-            } else {
-                (r, c + 1)
-            }
-        };
-        // The anchor's first cell that shows something; text of blanks shows no link.
-        let mut at = start;
-        while !matches!(self.ink_at(at), Ink::Rune(_)) {
-            if at == end {
-                return true;
-            }
-            at = next(at);
+        if cols == 0 {
+            return true;
         }
-        // Back to the start of its word, which may lie before the anchor.
-        let (first, last) = self.line_rows_on_screen(at.0);
-        while at != (first, 0) {
-            let before = match at.1.checked_sub(1) {
-                Some(c) => (at.0, c),
-                None => match at.0.checked_sub(1) {
-                    Some(r) => (r, cols.saturating_sub(1)),
-                    None => break,
-                },
+        // The logical line as one flat run of cells, as anchor_span walks it.
+        let (first, last) = self.line_rows_on_screen(start.0);
+        let cell = |n: usize| (first + n / cols, n % cols);
+        let flat = |(r, c): (usize, usize)| r.saturating_sub(first) * cols + c;
+        let total = (last.saturating_sub(first) + 1) * cols;
+        let ink = |n: usize| self.ink_at(cell(n));
+
+        // Back to the start of the word the anchor's text begins in.
+        let mut n = flat(start);
+        if !matches!(ink(n), Ink::Blank) {
+            while n > 0 && !matches!(ink(n - 1), Ink::Blank) {
+                n -= 1;
+            }
+        }
+        let end = flat(end);
+        let mut after_letter = false;
+        while n <= end {
+            match ink(n) {
+                Ink::Blank => after_letter = false,
+                Ink::Spacer => {}
+                Ink::Rune(rune) => {
+                    let folded = fold(rune);
+                    // Every scheme reads_as_link accepts starts with one of these. A row's
+                    // first cell starts a word to the eye, though a soft wrap runs the word
+                    // on from the row above.
+                    if matches!(folded, 'h' | 'f' | 'm')
+                        && (!after_letter || n % cols == 0)
+                        && let Some((agrees, stop)) = self.read_label_link(first, n, total, probe)
+                    {
+                        if !agrees {
+                            return false;
+                        }
+                        // The rest of the word is the link's own.
+                        n = self.next_blank(first, stop, end);
+                        continue;
+                    }
+                    after_letter = folded.is_ascii_alphabetic();
+                }
+            }
+            n += 1;
+        }
+        true
+    }
+
+    /// The first blank cell from flat cell from through end of the logical line starting
+    /// at display row first, or end + 1. Walks a row at a time, since a long link's tail
+    /// is most of what a lookup reads.
+    fn next_blank(&self, first: usize, from: usize, end: usize) -> usize {
+        let (cols, _) = self.dimensions();
+        let mut n = from;
+        while n <= end {
+            let (r, c0) = (first + n / cols, n % cols);
+            let Some(line) = self.view_line(r) else {
+                return n;
             };
-            if matches!(self.ink_at(before), Ink::Blank) {
-                break;
+            let stop = (end - (n - c0)).min(cols.saturating_sub(1));
+            for c in c0..=stop {
+                if matches!(self.ink_in(line, c), Ink::Blank) {
+                    return n - c0 + c;
+                }
             }
-            at = before;
+            n += stop + 1 - c0;
         }
-        // Forward as far as the host, which may lie past the anchor.
+        n
+    }
+
+    /// Read label text from flat cell from of the logical line starting at display row
+    /// first, as far as a link's host. None when its first characters do not read as a
+    /// link; otherwise whether its host names the target's, and the cell the read
+    /// stopped at.
+    fn read_label_link(
+        &self,
+        first: usize,
+        from: usize,
+        total: usize,
+        probe: &mut LinkProbe,
+    ) -> Option<(bool, usize)> {
+        let (cols, _) = self.dimensions();
+        probe.text.clear();
         let mut scheme = ['\0'; SCHEME_READ];
         let mut read = 0;
         let mut in_authority = false;
-        loop {
-            match self.ink_at(at) {
+        let mut ipv6_host = false;
+        let mut n = from;
+        let mut at = (first + n / cols, n % cols);
+        let mut row: Option<(usize, &Row)> = None;
+        while n < total {
+            let line = match row {
+                Some((r, line)) if r == at.0 => line,
+                _ => match self.view_line(at.0) {
+                    Some(line) => {
+                        row = Some((at.0, line));
+                        line
+                    }
+                    None => break,
+                },
+            };
+            match self.ink_in(line, at.1) {
                 Ink::Blank => break,
                 Ink::Spacer => {}
                 Ink::Rune(rune) => {
+                    if in_authority && ends_label_host(rune, &probe.text, ipv6_host) {
+                        break;
+                    }
+                    if !in_authority && read >= SCHEME_READ {
+                        break;
+                    }
                     if let Some(slot) = scheme.get_mut(read) {
                         *slot = fold(rune);
                     }
                     read += 1;
                     probe.text.push(rune);
-                    if let Some(line) = self.view_line(at.0).filter(|line| line.has_marks(at.1)) {
+                    if line.has_marks(at.1) {
                         probe
                             .text
                             .extend(line.marks(at.1).filter(|&mark| !link::is_hidden(mark)));
                     }
-                    if in_authority && matches!(rune, '/' | '?' | '#') {
-                        break;
-                    }
+                    ipv6_host |= in_authority && probe.text.ends_with("://[");
                     in_authority |= rune == '/' && probe.text.ends_with("://");
                 }
             }
-            if at == (last, cols.saturating_sub(1)) || (!in_authority && read >= SCHEME_READ) {
-                break;
-            }
-            at = next(at);
+            n += 1;
+            at = if at.1 + 1 < cols {
+                (at.0, at.1 + 1)
+            } else {
+                (at.0 + 1, 0)
+            };
         }
         if !reads_as_link(scheme.get(..read.min(SCHEME_READ)).unwrap_or_default()) {
-            return true;
+            return None;
         }
-        match (host::read(&probe.text), host::read(&probe.url)) {
+        if in_authority {
+            let kept = probe
+                .text
+                .trim_end_matches(link::is_trailing_punctuation)
+                .len();
+            probe.text.truncate(kept);
+        }
+        let agrees = match (host::read(&probe.text), host::read(&probe.url)) {
             (Host::Name(label), Host::Name(target)) => label.eq_ignore_ascii_case(target),
             (Host::Absent, Host::Absent) => true,
             _ => false,
-        }
+        };
+        Some((agrees, n))
     }
 
     /// What display cell `at` shows a reader of a link's text. A space, a character that
     /// draws nothing, a braille blank and a concealed (SGR 8) cell all show a blank, so
     /// each ends a word, as it does to the eye.
     fn ink_at(&self, (r, c): (usize, usize)) -> Ink {
-        let Some(cell) = self.view_line(r).and_then(|line| line.cells.get(c)) else {
+        match self.view_line(r) {
+            Some(line) => self.ink_in(line, c),
+            None => Ink::Blank,
+        }
+    }
+
+    /// ink_at for a row already in hand.
+    fn ink_in(&self, line: &Row, c: usize) -> Ink {
+        let Some(cell) = line.cells.get(c) else {
             return Ink::Blank;
         };
         if cell.is_wide_spacer() {
@@ -932,6 +1020,19 @@ const BRAILLE_BLANK: char = '\u{2800}';
 /// How many characters of a word decide whether it reads as a link: `https:/` and
 /// `mailto:` are seven, and an eighth lets a `://` complete.
 const SCHEME_READ: usize = 8;
+
+/// Whether c ends the host of a link in label text that reads text so far: the
+/// start of its path, query or fragment, a bracket, or anything that ends a URL. A
+/// square bracket opens or closes an IPv6 host instead where one belongs.
+fn ends_label_host(c: char, text: &str, ipv6_host: bool) -> bool {
+    match c {
+        c if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') => false,
+        '/' | '?' | '#' | '(' | ')' => true,
+        '[' => !text.ends_with("://"),
+        ']' => !ipv6_host,
+        c => link::ends_url(c),
+    }
+}
 
 /// Whether a word whose first characters, [`fold`]ed, are `scheme` reads as a link: an
 /// allowed scheme and its colon, with a slash or backslash after it for the schemes that

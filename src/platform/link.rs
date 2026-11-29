@@ -106,7 +106,7 @@ fn scheme_at(text: &str, at: usize) -> Option<usize> {
     let preceded = text
         .get(..at)
         .and_then(|before| before.chars().next_back())
-        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        .is_some_and(continues_scheme);
     (!preceded).then_some(scheme.len())
 }
 
@@ -154,6 +154,23 @@ fn extent(text: &str, start: usize, scheme_len: usize) -> Option<Range<usize>> {
     (last_safe > body).then_some(start..last_safe)
 }
 
+/// Whether c ends a URL wherever it falls: whitespace, a control, an ASCII character a
+/// URL cannot hold, or a bracket or quotation mark outside ASCII.
+pub(crate) fn ends_url(c: char) -> bool {
+    matches!(classify(c), Class::Hard)
+}
+
+/// Whether c is prose punctuation that a URL may hold but does not end on.
+pub(crate) fn is_trailing_punctuation(c: char) -> bool {
+    matches!(classify(c), Class::Soft)
+}
+
+/// Whether c can continue a scheme, so a scheme right after it is the tail of a longer
+/// word (RFC 3986's ALPHA, DIGIT, "+", "-" and ".").
+fn continues_scheme(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+}
+
 /// What a character does to the URL being scanned.
 enum Class {
     /// Ends the URL unconditionally: whitespace, a control, or an ASCII character
@@ -170,7 +187,9 @@ enum Class {
 }
 
 /// Classify one character. The bracket and soft arms come first, so the RFC 3986
-/// membership test below only has to speak for what is left.
+/// membership test below only has to speak for what is left. Inlined into the scan:
+/// called out of line, it cost link_wrapped 9% more instructions (74,879 to 81,590).
+#[inline(always)]
 fn classify(c: char) -> Class {
     match c {
         // `[` and `]` are not decoration: they fence an IPv6 literal host
