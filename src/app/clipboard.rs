@@ -517,7 +517,10 @@ impl State {
             return Ok(None);
         }
         let ops = self.sel(t).ops;
-        let (read_end, write_end) = ffi::pipe()?;
+        let (read_end, write_end) = match ffi::pipe() {
+            Ok(ends) => ends,
+            Err(error) => return Ok(paste_dropped(&error)),
+        };
         self.conn.request_with_fd(
             offer,
             ops.offer_receive,
@@ -532,9 +535,26 @@ impl State {
         // accepts the transfer and then never writes and never closes would otherwise
         // hang every tab until SIGKILL, on an ordinary Ctrl+Shift+V. A real transfer
         // completes in microseconds, so the budget is only ever spent on a broken peer.
-        let bytes = ffi::read_to_end_bounded(read_end.as_raw_fd(), PASTE_BUDGET, PASTE_MAX)?;
-        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        Ok(read_selection_pipe(
+            read_end.as_raw_fd(),
+            PASTE_BUDGET,
+            PASTE_MAX,
+        ))
     }
+}
+
+/// The text in a selection pipe, or None when the transfer fails: no EOF within
+/// budget, more than max_bytes, or a read error. A failed transfer costs the paste only.
+fn read_selection_pipe(fd: RawFd, budget: Duration, max_bytes: usize) -> Option<String> {
+    match ffi::read_to_end_bounded(fd, budget, max_bytes) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) => paste_dropped(&error),
+    }
+}
+
+fn paste_dropped(error: &impl std::fmt::Display) -> Option<String> {
+    eprintln!("bnkterm: clipboard paste dropped: {error}");
+    None
 }
 
 /// Whether a clipboard MIME type carries text we can paste.
@@ -571,7 +591,13 @@ fn mime_rank(mime: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::clipboard::{CLIPBOARD_OPS, Route, SelectionState, SelectionTransport};
+    use std::os::unix::io::AsRawFd;
+    use std::time::Duration;
+
+    use crate::app::clipboard::{
+        CLIPBOARD_OPS, Route, SelectionState, SelectionTransport, read_selection_pipe,
+    };
+    use crate::platform::ffi;
 
     #[test]
     fn a_send_to_a_replaced_source_still_has_its_fd_taken() {
@@ -738,5 +764,32 @@ mod tests {
         st.take_selection(99);
         assert_eq!(st.selection_offer, 99);
         assert_eq!(st.selection_text_mime, None);
+    }
+
+    #[test]
+    fn a_failed_selection_transfer_yields_no_paste() {
+        // A peer that keeps its end open and never writes.
+        let (read_end, _write_end) = ffi::pipe().expect("pipe");
+        assert_eq!(
+            read_selection_pipe(read_end.as_raw_fd(), Duration::from_millis(5), 64),
+            None
+        );
+
+        // A payload past the cap.
+        let (read_end, write_end) = ffi::pipe().expect("pipe");
+        ffi::write_some(write_end.as_raw_fd(), &[b'a'; 32]).expect("write");
+        drop(write_end);
+        assert_eq!(
+            read_selection_pipe(read_end.as_raw_fd(), Duration::from_millis(50), 16),
+            None
+        );
+
+        let (read_end, write_end) = ffi::pipe().expect("pipe");
+        ffi::write_some(write_end.as_raw_fd(), b"hello").expect("write");
+        drop(write_end);
+        assert_eq!(
+            read_selection_pipe(read_end.as_raw_fd(), Duration::from_millis(50), 64).as_deref(),
+            Some("hello")
+        );
     }
 }
