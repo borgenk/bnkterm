@@ -288,10 +288,12 @@ impl TerminalCore {
             return;
         };
         let found = self.screen.link_at(row, col, &mut self.probe);
+        let link = self.probe.anchor();
         let hover = found
             .zip(self.probe.verdict())
             .map(|((start, end), verdict)| LinkHover {
                 span: CellSpan { start, end },
+                link,
                 verdict,
             });
         self.set_hover(hover);

@@ -534,12 +534,10 @@ impl Screen {
         ((start, 0), (end, last_col))
     }
 
-    /// The display rows the logical line at display `row` spans, clipped to the visible
-    /// band. A hyperlink is a *hover* concern — re-probed on every pointer motion, never
-    /// stored across output, and underlined row by row on screen — so unlike a selection
-    /// it works in display rows and stops at the edge of what is drawn, even where the
-    /// logical line runs on past it. The clamps are safe because `row` is on screen and
-    /// the line contains it: a bound that does not resolve is off the band on that side.
+    /// The display rows the logical line at display row spans, clipped to the visible
+    /// band, which is as far as an anchor's label is read. The clamps are safe because
+    /// row is on screen and the line contains it: a bound that does not resolve is off
+    /// the band on that side.
     pub(super) fn line_rows_on_screen(&self, row: usize) -> (usize, usize) {
         let rows = self.dimensions().1;
         let ((first, _), (last, _)) = self.line_at(self.abs_row(row));
@@ -549,30 +547,83 @@ impl Screen {
         )
     }
 
-    /// The hyperlink under display `(row, col)`: the inclusive cell range its text
-    /// occupies, in reading order, with the URL and the verdict on it left in `probe`
-    /// for [`LinkProbe::url`] and [`LinkProbe::verdict`] to read. `None` when that cell
-    /// is not inside one. A refused link is still a hit, so it can be shown as refused.
+    /// Whether display row ends in wrap padding, honoring the scroll offset.
+    pub fn view_ends_in_wrap_padding(&self, row: usize) -> bool {
+        self.ends_in_wrap_padding(self.abs_row(row))
+    }
+
+    /// The inclusive column span of display row belonging to an OSC 8 anchor id whose
+    /// overall visible extent is start..=end. On multi-row anchors this returns only the
+    /// anchor's own run on row, leaving leading indentation and trailing blank margins
+    /// ununderlined.
+    pub fn view_anchor_row_cols(
+        &self,
+        row: usize,
+        start: (usize, usize),
+        end: (usize, usize),
+        id: LinkId,
+    ) -> Option<(usize, usize)> {
+        if row < start.0 || row > end.0 {
+            return None;
+        }
+        let cols = self.dimensions().0;
+        let last_col = cols.saturating_sub(1);
+        if start.0 == end.0 {
+            return Some((start.1.min(last_col), end.1.min(last_col)));
+        }
+        let line = self.view_line(row)?;
+        if row == start.0 {
+            let first = start.1.min(last_col);
+            let mut last = first;
+            while last + 1 < cols && line.cells.get(last + 1).is_some_and(|c| c.link == id) {
+                last += 1;
+            }
+            Some((first, last))
+        } else if row == end.0 {
+            let last = end.1.min(last_col);
+            let mut first = last;
+            while first > 0 && line.cells.get(first - 1).is_some_and(|c| c.link == id) {
+                first -= 1;
+            }
+            Some((first, last))
+        } else {
+            let first = self.first_non_gap(line, cols, id)?;
+            if !line.cells.get(first).is_some_and(|c| c.link == id) {
+                return None;
+            }
+            let mut last = first;
+            while last + 1 < cols && line.cells.get(last + 1).is_some_and(|c| c.link == id) {
+                last += 1;
+            }
+            Some((first, last))
+        }
+    }
+
+    /// The hyperlink under display (row, col): the inclusive cell range its text
+    /// occupies, in reading order, with the URL, the verdict on it and its anchor id left
+    /// in probe. None when that cell is not inside one. A refused link is still a hit, so
+    /// it can be shown as refused.
     ///
-    /// The scan runs over the whole *logical* line (soft wraps joined, the same walk
-    /// [`Self::line_at`] does), because a URL printed near the right margin routinely
-    /// continues on the next display row, and half a URL is not a URL. So the range
-    /// returned is contiguous in reading order and may span rows — the first row from
-    /// its start column to the right edge, then whole rows, then the last row to its
-    /// end column — which is exactly the geometry the painter already highlights for a
-    /// selection.
+    /// For a bare URL the scan runs over the whole logical line, soft wraps joined and
+    /// wrap padding dropped, because a URL printed near the right margin routinely
+    /// continues on the next display row, and half a URL is not a URL. It reads rows
+    /// above and below the viewport as far as the longest URL a link may hold, so a URL
+    /// partly scrolled out of view still resolves whole, and the range returned is
+    /// clipped to the viewport. That range is contiguous in reading order and may span
+    /// rows: the first row from its start column to the right edge, then whole rows, then
+    /// the last row to its end column.
     ///
     /// Wide glyphs are handled at both ends: probing a spacer probes its leader (the
     /// right half of a character is the character), and a range ending on a leader is
     /// widened over its spacer, so the underline never stops half a glyph short.
     ///
-    /// An OSC 8 anchor short-circuits all of that. When the cell carries a [`LinkId`],
-    /// the child has *told* us these cells are this link, so there is nothing to infer:
-    /// the extent is the run of cells sharing the id, and the URL and verdict are the
-    /// ones it interned. That holds for a refused anchor too, so a URL printed as its
-    /// label is never offered in its place. The text scan is the fallback for every
-    /// other cell, and judges what it finds by the same rules. It reads each anchored
-    /// cell as a space, so a bare URL never runs into an anchor's text.
+    /// An OSC 8 anchor short-circuits the scan. When the cell carries a LinkId, the child
+    /// has said these cells are this link: the extent is what anchor_span joins, and the
+    /// URL and verdict are the ones it interned. That holds for a refused anchor too, so
+    /// a URL printed as its label is never offered in its place. The text scan is the
+    /// fallback for every other cell, and judges what it finds by the same rules. It
+    /// reads each anchored cell as a space, so a bare URL never runs into an anchor's
+    /// text.
     pub fn link_at(
         &self,
         row: usize,
@@ -583,24 +634,27 @@ impl Screen {
         probe.runes.clear();
         probe.url.clear();
         probe.verdict = None;
+        probe.anchor = LinkId::NONE;
 
         let (cols, rows) = self.dimensions();
         if col >= cols || row >= rows {
             return None;
         }
+        let line = self.view_line(row)?;
         // The right half of a wide glyph belongs to the glyph on its left.
-        let col = if self.view_cell(row, col).is_wide_spacer() {
+        let col = if line.cells.get(col).is_some_and(|c| c.is_wide_spacer()) {
             col.saturating_sub(1)
         } else {
             col
         };
 
-        let id = self.view_cell(row, col).link;
+        let id = line.cells.get(col).map_or(LinkId::NONE, |c| c.link);
         if let Some(target) = self.links.get(id) {
             let span = self.anchor_span(row, col, id);
             probe.url.push_str(&target.url);
+            probe.anchor = id;
             probe.verdict = Some(match target.verdict {
-                Verdict::Open if !self.label_agrees(span, probe) => {
+                Verdict::Open if !self.label_agrees(span, id, probe) => {
                     Verdict::Refused(Refusal::LabelHost)
                 }
                 verdict => verdict,
@@ -608,34 +662,80 @@ impl Screen {
             return Some(span);
         }
         // Byte offset of the probed cell's rune, recorded as that rune is pushed.
+        // Walk the logical line across soft wraps, including rows just off the top or
+        // bottom of the viewport (bounded by LINK_URL_MAX) so a scrolled wrapped URL
+        // still resolves whole.
         let mut at = None;
-        let (first, last) = self.line_rows_on_screen(row);
-        for r in first..=last {
-            for c in 0..cols {
-                let cell = self.view_cell(r, c);
+        let abs = self.abs_row(row);
+        let ((line_first, _), (line_last, _)) = self.line_at(abs);
+        let top_abs = self.abs_row(0);
+        let bot_abs = self.abs_row(rows.saturating_sub(1));
+        let extra = u64::try_from(LINK_URL_MAX / cols.max(1) + 2).unwrap_or(u64::MAX);
+        let scan_first = line_first.max(AbsRow(top_abs.0.saturating_sub(extra)));
+        let scan_last = line_last.min(AbsRow(bot_abs.0.saturating_add(extra)));
+        let buf = self.active();
+        let mut r_abs = scan_first;
+        while r_abs <= scan_last {
+            let Some(line) = buf.abs_row(r_abs) else {
+                break;
+            };
+            let next_row = r_abs.next().filter(|&n| n <= scan_last);
+            let padding = next_row.is_some_and(|n| line.ends_in_wrap_padding(buf.abs_row(n)));
+            let limit = if padding {
+                cols.saturating_sub(1)
+            } else {
+                cols
+            };
+            let has_marks = !line.combining.is_empty();
+            for c in 0..limit {
+                let Some(&cell) = line.cells.get(c) else {
+                    break;
+                };
                 if cell.is_wide_spacer() {
                     continue;
                 }
-                if (r, c) == (row, col) {
+                if r_abs == abs && c == col {
                     at = Some(probe.text.len());
                 }
-                probe.runes.push((probe.text.len(), (r, c)));
+                probe.runes.push((probe.text.len(), (r_abs, c)));
                 if cell.link.is_set() {
                     probe.text.push(' ');
                     continue;
                 }
-                probe.text.push(cell.rune);
-                probe.text.extend(self.view_marks(r, c));
+                probe.text.push(cell.rune());
+                if has_marks {
+                    probe.text.extend(line.marks(c));
+                }
             }
+            let Some(next) = next_row else {
+                break;
+            };
+            r_abs = next;
         }
 
         let found = crate::platform::link::find_at(&probe.text, at?)?;
-        // `found.end` is exclusive, so the last rune inside the link is the one
+        // found.end is exclusive, so the last rune inside the link is the one
         // covering the byte before it.
-        let start = probe.cell_at(found.start)?;
-        let mut end = probe.cell_at(found.end.checked_sub(1)?)?;
+        let start_abs = probe.cell_at(found.start)?;
+        let end_abs = probe.cell_at(found.end.checked_sub(1)?)?;
         probe.url.push_str(probe.text.get(found)?);
         probe.verdict = Some(verdict::judge(&probe.url, &self.hostname));
+        let start = match self.display_row(start_abs.0) {
+            Some(r) => (r, start_abs.1),
+            None => (0, 0),
+        };
+        let mut end = match self.display_row(end_abs.0) {
+            Some(r) => (r, end_abs.1),
+            None => {
+                let last_row = rows.saturating_sub(1);
+                let last_col = if self.view_ends_in_wrap_padding(last_row) {
+                    cols.saturating_sub(2)
+                } else {
+                    cols.saturating_sub(1)
+                };
+                (last_row, last_col)
+            }
+        };
         if self.view_cell(end.0, end.1).is_wide_leader() && end.1 + 1 < cols {
             end.1 += 1;
         }
@@ -660,14 +760,24 @@ impl Screen {
     fn label_agrees(
         &self,
         (start, end): ((usize, usize), (usize, usize)),
+        id: LinkId,
         probe: &mut LinkProbe,
     ) -> bool {
         let (cols, _) = self.dimensions();
         if cols == 0 {
             return true;
         }
-        // The logical line as one flat run of cells, as anchor_span walks it.
-        let (first, last) = self.line_rows_on_screen(start.0);
+        // Cover every soft-wrapped row from the anchor's opening row through its
+        // closing row, including multi-row anchors across hard line breaks.
+        let (first, last) = if start.0 == end.0 {
+            self.line_rows_on_screen(start.0)
+        } else {
+            (
+                self.line_rows_on_screen(start.0).0,
+                self.line_rows_on_screen(end.0).1,
+            )
+        };
+        let rows = (start.0, end.0);
         let cell = |n: usize| (first + n / cols, n % cols);
         let flat = |(r, c): (usize, usize)| r.saturating_sub(first) * cols + c;
         let total = (last.saturating_sub(first) + 1) * cols;
@@ -693,13 +803,20 @@ impl Screen {
                     // on from the row above.
                     if matches!(folded, 'h' | 'f' | 'm')
                         && (!after_letter || n % cols == 0)
-                        && let Some((agrees, stop)) = self.read_label_link(first, n, total, probe)
+                        && let Some(link) = self.read_label_link(first, rows, id, n, total, probe)
                     {
-                        if !agrees {
+                        if !link.agrees {
                             return false;
                         }
-                        // The rest of the word is the link's own.
-                        n = self.next_blank(first, stop, end);
+                        if link.crossed {
+                            // The line the read ran on into reads on its own, so its words
+                            // are read again from where the host ended.
+                            n = link.stop;
+                            after_letter = false;
+                        } else {
+                            // The rest of the word is the link's own.
+                            n = self.next_blank(first, link.stop, end);
+                        }
                         continue;
                     }
                     after_letter = folded.is_ascii_alphabetic();
@@ -733,22 +850,26 @@ impl Screen {
     }
 
     /// Read label text from flat cell from of the logical line starting at display row
-    /// first, as far as a link's host. None when its first characters do not read as a
-    /// link; otherwise whether its host names the target's, and the cell the read
-    /// stopped at.
+    /// first, as far as a link's host. rows is the first and last display row of anchor
+    /// id, and the read crosses the margin where the anchor breaks across them, and runs
+    /// on across a line break with no margin unless the next row opens with a link of its
+    /// own. None when its first characters do not read as a link.
     fn read_label_link(
         &self,
         first: usize,
+        rows: (usize, usize),
+        id: LinkId,
         from: usize,
         total: usize,
         probe: &mut LinkProbe,
-    ) -> Option<(bool, usize)> {
+    ) -> Option<LabelLink> {
         let (cols, _) = self.dimensions();
         probe.text.clear();
         let mut scheme = ['\0'; SCHEME_READ];
         let mut read = 0;
         let mut in_authority = false;
         let mut ipv6_host = false;
+        let mut crossed = false;
         let mut n = from;
         let mut at = (first + n / cols, n % cols);
         let mut row: Option<(usize, &Row)> = None;
@@ -764,7 +885,15 @@ impl Screen {
                 },
             };
             match self.ink_in(line, at.1) {
-                Ink::Blank => break,
+                Ink::Blank => {
+                    let Some(resume) = self.anchor_resumes(line, at, rows, id) else {
+                        break;
+                    };
+                    at = resume;
+                    n = at.0.saturating_sub(first) * cols + at.1;
+                    crossed = true;
+                    continue;
+                }
                 Ink::Spacer => {}
                 Ink::Rune(rune) => {
                     if in_authority && ends_label_host(rune, &probe.text, ipv6_host) {
@@ -788,11 +917,20 @@ impl Screen {
                 }
             }
             n += 1;
-            at = if at.1 + 1 < cols {
-                (at.0, at.1 + 1)
-            } else {
-                (at.0 + 1, 0)
-            };
+            if at.1 + 1 < cols {
+                at.1 += 1;
+                continue;
+            }
+            at = (at.0 + 1, 0);
+            if !line.wrapped {
+                crossed = true;
+                if self
+                    .view_line(at.0)
+                    .is_some_and(|below| self.begins_link(below, 0))
+                {
+                    break;
+                }
+            }
         }
         if !reads_as_link(scheme.get(..read.min(SCHEME_READ)).unwrap_or_default()) {
             return None;
@@ -809,7 +947,62 @@ impl Screen {
             (Host::Absent, Host::Absent) => true,
             _ => false,
         };
-        Some((agrees, n))
+        Some(LabelLink {
+            agrees,
+            stop: n,
+            crossed,
+        })
+    }
+
+    /// Where the text of anchor id resumes after the blank at at, when the anchor spans
+    /// display rows top..=bottom and that blank is the margin where it breaks across
+    /// lines: blanks from at to the end of a row the anchor continues from, then the next
+    /// row's indentation, or the indentation of a row it continues onto, which a read
+    /// reaches straight from the row above when the text there runs to the last column.
+    /// None for a blank anywhere else, which ends the word as it does to the eye, and
+    /// where the next line opens with a link of its own, which reads as a new link and
+    /// is checked as one.
+    fn anchor_resumes(
+        &self,
+        line: &Row,
+        at: (usize, usize),
+        (top, bottom): (usize, usize),
+        id: LinkId,
+    ) -> Option<(usize, usize)> {
+        let cols = self.dimensions().0;
+        let blank = |line: &Row, c: usize| self.shows_nothing(line, c);
+        let (row, line) = if at.0 > top && at.0 <= bottom && (0..=at.1).all(|c| blank(line, c)) {
+            (at.0, line)
+        } else if at.0 < bottom && (at.1..cols).all(|c| blank(line, c)) {
+            (at.0 + 1, self.view_line(at.0 + 1)?)
+        } else {
+            return None;
+        };
+        let col = (0..cols).find(|&c| !blank(line, c))?;
+        let continues = line.cells.get(col).is_some_and(|cell| cell.link == id);
+        (continues && !self.begins_link(line, col)).then_some((row, col))
+    }
+
+    /// Whether the text from cell col of line, as far as a blank, reads as a link.
+    fn begins_link(&self, line: &Row, col: usize) -> bool {
+        let mut scheme = ['\0'; SCHEME_READ];
+        let mut read = 0;
+        for c in col..self.dimensions().0 {
+            if read >= SCHEME_READ {
+                break;
+            }
+            match self.ink_in(line, c) {
+                Ink::Blank => break,
+                Ink::Spacer => {}
+                Ink::Rune(rune) => {
+                    if let Some(slot) = scheme.get_mut(read) {
+                        *slot = fold(rune);
+                    }
+                    read += 1;
+                }
+            }
+        }
+        reads_as_link(scheme.get(..read).unwrap_or_default())
     }
 
     /// What display cell `at` shows a reader of a link's text. A space, a character that
@@ -820,6 +1013,37 @@ impl Screen {
             Some(line) => self.ink_in(line, c),
             None => Ink::Blank,
         }
+    }
+
+    /// Whether cell c of line shows nothing, as ink_in reads it, and carries no mark that
+    /// draws. The label read crosses only such cells at a margin.
+    fn shows_nothing(&self, line: &Row, c: usize) -> bool {
+        let Some(&cell) = line.cells.get(c) else {
+            return false;
+        };
+        if !line.combining.is_empty() && !line.marks(c).all(link::is_hidden) {
+            return false;
+        }
+        cell == PackedCell::BLANK || matches!(self.ink_in(line, c), Ink::Blank)
+    }
+
+    /// Whether cell c of line can sit in the margin between the lines of anchor id: a cell
+    /// outside the anchor that shows nothing. Another anchor's blanks count, since they
+    /// look the same as spaces.
+    fn is_anchor_gap(&self, line: &Row, c: usize, id: LinkId) -> bool {
+        line.cells.get(c).is_some_and(|cell| cell.link != id) && self.shows_nothing(line, c)
+    }
+
+    /// The first column of line that is not a gap of anchor id.
+    fn first_non_gap(&self, line: &Row, cols: usize, id: LinkId) -> Option<usize> {
+        (0..cols.min(line.cells.len())).find(|&c| !self.is_anchor_gap(line, c, id))
+    }
+
+    /// The last column of line that is not a gap of anchor id.
+    fn last_non_gap(&self, line: &Row, cols: usize, id: LinkId) -> Option<usize> {
+        (0..cols.min(line.cells.len()))
+            .rev()
+            .find(|&c| !self.is_anchor_gap(line, c, id))
     }
 
     /// ink_at for a row already in hand.
@@ -843,28 +1067,17 @@ impl Screen {
         }
     }
 
-    /// The extent of the OSC 8 anchor `id` around `(row, col)`: the unbroken run of
-    /// cells carrying that same id, walked in reading order across the whole logical
-    /// line, so an anchor that soft-wraps at the margin underlines whole.
+    /// The extent of the OSC 8 anchor id around (row, col): the contiguous run of cells
+    /// carrying that id on row, extended across adjacent rows when only unlinked cells
+    /// that show nothing separate the runs. That joins soft wraps (including
+    /// wide-character wrap padding), hard newlines inside an open anchor, and indented
+    /// wraps where a program closes and reopens the same URL across lines, while keeping
+    /// separate anchors on the same row or separated by prose distinct. Anchors are
+    /// interned by URL, so two anchors to one URL, the first ending its line and the
+    /// second starting the next, join too: their cells are those of one anchor broken
+    /// across the lines.
     ///
-    /// The run — rather than "every cell with this id" — is what makes two anchors that
-    /// happen to share a URL (and so an id) stay two links: the plain cells between
-    /// them break the run. It is also why an ICH-opened gap splits an anchor, which is
-    /// the honest reading once the label is no longer contiguous.
-    ///
-    /// ```text
-    ///        col 0                     cols-1
-    ///   row  ┌───────────────────────────────┐
-    ///    r   │ $ ls  [docs····················│  ← id 7 starts, hits the margin
-    ///   r+1  │····/spec.md]  README.md       │  ← id 7 continues, then plain cells
-    ///        └───────────────────────────────┘
-    ///          the span runs start → end in reading order, exactly the geometry
-    ///          `push_hover_rule` already knows how to underline row by row.
-    /// ```
-    ///
-    /// Out of line, so where its loop lands does not move with the rest of
-    /// [`Self::link_at`]: inlined, it measured up to 30% slower on the anchor lookups
-    /// after changes that never ran on them.
+    /// Out of line so its loop layout stays independent of link_at.
     #[inline(never)]
     pub(super) fn anchor_span(
         &self,
@@ -872,30 +1085,105 @@ impl Screen {
         col: usize,
         id: LinkId,
     ) -> ((usize, usize), (usize, usize)) {
-        let (cols, _) = self.dimensions();
-        let (first, last) = self.line_rows_on_screen(row);
-        // Walk the logical line as one flat sequence of cells, so crossing a soft wrap
-        // needs no special case: cell `n` is at (first + n / cols, n % cols). Only the
-        // link id is compared, read straight off the row with no style to resolve.
-        let cell_of = |n: usize| (first + n / cols, n % cols);
-        let link = |n: usize| {
-            let (r, c) = cell_of(n);
-            self.view_line(r)
-                .and_then(|line| line.cells.get(c))
-                .map_or(LinkId::NONE, |cell| cell.link)
+        let (cols, rows) = self.dimensions();
+        let Some(line) = self.view_line(row) else {
+            return ((row, col), (row, col));
         };
-        let total = (last - first + 1) * cols;
-        let here = (row - first) * cols + col;
+        let mut start_row = row;
+        let mut start_col = col;
+        while start_col > 0
+            && line
+                .cells
+                .get(start_col - 1)
+                .is_some_and(|cell| cell.link == id)
+        {
+            start_col -= 1;
+        }
+        let mut end_row = row;
+        let mut end_col = col;
+        while end_col + 1 < cols
+            && line
+                .cells
+                .get(end_col + 1)
+                .is_some_and(|cell| cell.link == id)
+        {
+            end_col += 1;
+        }
 
-        let mut start = here;
-        while start > 0 && link(start - 1) == id {
-            start -= 1;
+        let mut curr = line;
+        while start_row > 0 {
+            let Some(above) = self.view_line(start_row - 1) else {
+                break;
+            };
+            if !above.has_link {
+                break;
+            }
+            if !(0..start_col)
+                .rev()
+                .all(|c| self.is_anchor_gap(curr, c, id))
+            {
+                break;
+            }
+            let Some(prev_end) = self.last_non_gap(above, cols, id) else {
+                break;
+            };
+            if !above
+                .cells
+                .get(prev_end)
+                .is_some_and(|cell| cell.link == id)
+            {
+                break;
+            }
+            let mut prev_start = prev_end;
+            while prev_start > 0
+                && above
+                    .cells
+                    .get(prev_start - 1)
+                    .is_some_and(|cell| cell.link == id)
+            {
+                prev_start -= 1;
+            }
+            start_row -= 1;
+            start_col = prev_start;
+            curr = above;
         }
-        let mut end = here;
-        while end + 1 < total && link(end + 1) == id {
-            end += 1;
+
+        let mut curr = line;
+        while end_row + 1 < rows {
+            let Some(below) = self.view_line(end_row + 1) else {
+                break;
+            };
+            if !below.has_link {
+                break;
+            }
+            if !((end_col + 1)..cols).all(|c| self.is_anchor_gap(curr, c, id)) {
+                break;
+            }
+            let Some(next_start) = self.first_non_gap(below, cols, id) else {
+                break;
+            };
+            if !below
+                .cells
+                .get(next_start)
+                .is_some_and(|cell| cell.link == id)
+            {
+                break;
+            }
+            let mut next_end = next_start;
+            while next_end + 1 < cols
+                && below
+                    .cells
+                    .get(next_end + 1)
+                    .is_some_and(|cell| cell.link == id)
+            {
+                next_end += 1;
+            }
+            end_row += 1;
+            end_col = next_end;
+            curr = below;
         }
-        (cell_of(start), cell_of(end))
+
+        ((start_row, start_col), (end_row, end_col))
     }
 
     /// A visible row as text: base runes with their combining marks, wide spacers
@@ -1003,6 +1291,15 @@ impl Screen {
         }
         out
     }
+}
+
+/// A link read_label_link found in an anchor's label: whether its host names the
+/// target's, the flat cell the read stopped at, and whether the read crossed a line
+/// break on the way.
+struct LabelLink {
+    agrees: bool,
+    stop: usize,
+    crossed: bool,
 }
 
 /// What a cell shows a reader of a link's text ([`Screen::ink_at`]).

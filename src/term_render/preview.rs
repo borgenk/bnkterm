@@ -107,6 +107,7 @@ mod tests {
         build_display_list(&FrameInputs {
             hover: Some(LinkHover {
                 span,
+                link: LinkId::NONE,
                 verdict: Verdict::Open,
             }),
             preview: Some(text),

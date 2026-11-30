@@ -388,7 +388,7 @@ impl LinkId {
     pub const NONE: LinkId = LinkId(0);
 
     /// Whether this cell is inside a hyperlink at all, refused or not.
-    fn is_set(self) -> bool {
+    pub fn is_set(self) -> bool {
         self != LinkId::NONE
     }
 }
@@ -1041,18 +1041,19 @@ pub enum ResizeEffect {
 /// nothing else.
 #[derive(Default)]
 pub struct LinkProbe {
-    /// The logical line under the pointer: its soft-wrapped display rows joined, wide
-    /// spacers dropped. Exactly the text [`crate::platform::link`] scans. Over an
-    /// anchor, the first word of its text instead, which must not name another host.
+    /// The logical line under the pointer: its soft-wrapped rows joined, wide spacers
+    /// and wrap padding dropped. Over an anchor, the label words being checked against
+    /// the target host.
     text: String,
-    /// Where each rune of `text` came from: its byte offset, and the display cell that
-    /// printed it. Ascending in both, so a byte offset maps back to a cell by binary
-    /// search (see [`LinkProbe::cell_at`]).
-    runes: Vec<(usize, (usize, usize))>,
+    /// Where each rune of text came from: its byte offset and the absolute cell that
+    /// printed it. Ascending in both, so a byte offset maps back by binary search.
+    runes: Vec<(usize, (AbsRow, usize))>,
     /// The URL of the most recent hit (empty after a miss).
     url: String,
-    /// The verdict on [`Self::url`] (`None` after a miss).
+    /// The verdict on the most recent hit (None after a miss).
     verdict: Option<Verdict>,
+    /// The OSC 8 anchor id of the most recent hit, or LinkId::NONE for a bare URL or miss.
+    anchor: LinkId,
 }
 
 impl LinkProbe {
@@ -1067,10 +1068,16 @@ impl LinkProbe {
         self.verdict
     }
 
-    /// The display cell whose rune covers byte offset `at` in [`Self::text`]: the last
-    /// rune that starts at or before it, so an offset landing inside a multi-byte rune
-    /// still resolves to the cell that printed it.
-    fn cell_at(&self, at: usize) -> Option<(usize, usize)> {
+    /// The OSC 8 anchor id of the last Screen::link_at hit, or LinkId::NONE for a bare
+    /// URL or miss.
+    pub fn anchor(&self) -> LinkId {
+        self.anchor
+    }
+
+    /// The absolute cell whose rune covers byte offset at in text: the last rune that
+    /// starts at or before it, so an offset inside a multi-byte rune resolves to the
+    /// cell that printed it.
+    fn cell_at(&self, at: usize) -> Option<(AbsRow, usize)> {
         let past = self.runes.partition_point(|(offset, _)| *offset <= at);
         self.runes.get(past.checked_sub(1)?).map(|&(_, cell)| cell)
     }

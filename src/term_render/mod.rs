@@ -82,7 +82,7 @@ mod rows;
 mod scrollbar;
 
 use crate::color::{Ground, Rgb, Theme};
-use crate::grid::{AbsRow, Attrs, Cell, RowEpoch, Screen};
+use crate::grid::{AbsRow, Attrs, Cell, LinkId, RowEpoch, Screen};
 use crate::panel::Panel;
 use crate::platform::freetype::{FaceKey, FontStyle, Fonts, Metrics};
 use crate::platform::geom::{Rect, Scale};
@@ -303,11 +303,13 @@ pub struct CellSpan {
     pub end: (usize, usize),
 }
 
-/// The hyperlink under the pointer: the cells its text covers, and whether it opens.
-/// A link that opens is ruled solid, a refused one dashed and dimmed.
+/// The hyperlink under the pointer: the cells its text covers, its OSC 8 anchor id
+/// (LinkId::NONE for a bare URL), and whether it opens. A link that opens is ruled
+/// solid, a refused one dashed and dimmed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinkHover {
     pub span: CellSpan,
+    pub link: LinkId,
     pub verdict: Verdict,
 }
 
@@ -912,7 +914,11 @@ mod tests {
         verdict: Verdict,
     ) -> DisplayList {
         build_display_list(&FrameInputs {
-            hover: Some(LinkHover { span, verdict }),
+            hover: Some(LinkHover {
+                span,
+                link: LinkId::NONE,
+                verdict,
+            }),
             ..inputs(s, &Theme::default())
         })
     }

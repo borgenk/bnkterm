@@ -847,3 +847,287 @@ fn the_link_table_is_bounded_in_bytes_and_not_only_in_count() {
         "the table filled without the fruitless-sweep guard ever engaging"
     );
 }
+
+#[test]
+fn an_anchor_joins_across_indented_hard_wrapped_lines() {
+    let url = "https://example.com/a/very/long/path/identifier";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"  ");
+    bytes.extend(anchor(url, "https://example.com/a/"));
+    bytes.extend_from_slice(b"\r\n  ");
+    bytes.extend(anchor(url, "very/long/path/ident"));
+    bytes.extend_from_slice(b"\r\n  ");
+    bytes.extend(anchor(url, "ifier"));
+    let mut s = Screen::new(30, 4);
+    feed(&mut s, &bytes);
+
+    let mut probe = LinkProbe::default();
+    let expected = ((0, 2), (2, 6));
+    for (row, col) in [(0, 5), (1, 10), (2, 4)] {
+        assert_eq!(
+            s.link_at(row, col, &mut probe),
+            Some(expected),
+            "hover ({row}, {col})"
+        );
+        assert_eq!(probe.url(), url);
+        assert_eq!(probe.verdict(), Some(Verdict::Open));
+        assert!(probe.anchor().is_set());
+    }
+    let id = probe.anchor();
+    assert_eq!(
+        s.view_anchor_row_cols(0, expected.0, expected.1, id),
+        Some((2, 23))
+    );
+    assert_eq!(
+        s.view_anchor_row_cols(1, expected.0, expected.1, id),
+        Some((2, 21))
+    );
+    assert_eq!(
+        s.view_anchor_row_cols(2, expected.0, expected.1, id),
+        Some((2, 6))
+    );
+    assert_eq!(s.link_at(1, 0, &mut probe), None, "leading indent");
+    assert_eq!(s.link_at(0, 28, &mut probe), None, "trailing margin");
+}
+
+#[test]
+fn an_anchor_joins_across_a_hard_newline_inside_it() {
+    let mut s = Screen::new(20, 3);
+    feed(
+        &mut s,
+        b"\x1b]8;;https://example.com/a\x1b\\line one\r\nline two\x1b]8;;\x1b\\",
+    );
+    let mut probe = LinkProbe::default();
+    let expected = ((0, 0), (1, 7));
+    assert_eq!(s.link_at(0, 3, &mut probe), Some(expected));
+    assert_eq!(s.link_at(1, 5, &mut probe), Some(expected));
+    assert_eq!(probe.url(), "https://example.com/a");
+}
+
+#[test]
+fn two_anchors_separated_by_prose_or_blank_line_stay_separate() {
+    let url = "https://example.com/a";
+    let mut probe = LinkProbe::default();
+
+    // Prose on either side of the line break keeps the two occurrences separate.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"  see ");
+    bytes.extend(anchor(url, "docs"));
+    bytes.extend_from_slice(b" here\r\n  see ");
+    bytes.extend(anchor(url, "docs"));
+    bytes.extend_from_slice(b" too");
+    let mut s = Screen::new(30, 3);
+    feed(&mut s, &bytes);
+    assert_eq!(s.link_at(0, 7, &mut probe), Some(((0, 6), (0, 9))));
+    assert_eq!(s.link_at(1, 7, &mut probe), Some(((1, 6), (1, 9))));
+
+    // A bullet before the next line keeps list items separate.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"  - ");
+    bytes.extend(anchor(url, "docs"));
+    bytes.extend_from_slice(b"\r\n  - ");
+    bytes.extend(anchor(url, "docs"));
+    let mut s = Screen::new(30, 3);
+    feed(&mut s, &bytes);
+    assert_eq!(s.link_at(0, 5, &mut probe), Some(((0, 4), (0, 7))));
+    assert_eq!(s.link_at(1, 5, &mut probe), Some(((1, 4), (1, 7))));
+
+    // An empty line between paragraphs keeps them separate.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"  ");
+    bytes.extend(anchor(url, "docs"));
+    bytes.extend_from_slice(b"\r\n\r\n  ");
+    bytes.extend(anchor(url, "docs"));
+    let mut s = Screen::new(30, 4);
+    feed(&mut s, &bytes);
+    assert_eq!(s.link_at(0, 3, &mut probe), Some(((0, 2), (0, 5))));
+    assert_eq!(s.link_at(2, 3, &mut probe), Some(((2, 2), (2, 5))));
+
+    // Two runs on row 0 where only the second continues onto row 1: the first stays
+    // standalone and the second joins row 1 symmetrically.
+    let mut bytes = Vec::new();
+    bytes.extend(anchor(url, "aaa"));
+    bytes.push(b' ');
+    bytes.extend(anchor(url, "bbb"));
+    bytes.extend_from_slice(b"\r\n  ");
+    bytes.extend(anchor(url, "ccc"));
+    let mut s = Screen::new(20, 3);
+    feed(&mut s, &bytes);
+    assert_eq!(s.link_at(0, 1, &mut probe), Some(((0, 0), (0, 2))));
+    assert_eq!(s.link_at(0, 5, &mut probe), Some(((0, 4), (1, 4))));
+    assert_eq!(s.link_at(1, 3, &mut probe), Some(((0, 4), (1, 4))));
+}
+
+#[test]
+fn a_hard_wrapped_anchor_checks_every_rows_label_against_its_target() {
+    let evil = "https://evil.example/x";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"  ");
+    bytes.extend(anchor(evil, "click here"));
+    bytes.extend_from_slice(b"\r\n  ");
+    bytes.extend(anchor(evil, "https://github.com/x"));
+    let mut s = Screen::new(30, 3);
+    feed(&mut s, &bytes);
+    let refused = Some(Verdict::Refused(Refusal::LabelHost));
+    assert_eq!(lookup_verdict(&s, 0, 4), refused, "from the first row");
+    assert_eq!(lookup_verdict(&s, 1, 4), refused, "from the second row");
+
+    // A deceptive host split across a hard wrap is still caught: whether the first
+    // row's part leaves a margin or reaches the last column (22 columns), behind
+    // indentation that draws as spaces (braille blanks, concealed cells, a space
+    // carrying a hidden mark, another anchor's blanks), and after a blank inside the
+    // anchor at the line's end. So is a link on the next line behind punctuation,
+    // which the read reaches as the rest of the host's word.
+    let indents = [
+        b"  ".to_vec(),
+        "\u{2800}\u{2800}".as_bytes().to_vec(),
+        b"\x1b[8mxx\x1b[28m".to_vec(),
+        " \u{200B} ".as_bytes().to_vec(),
+        anchor("https://other.example/", "  "),
+    ];
+    for cols in [22, 30, 40] {
+        for indent in &indents {
+            for first in ["https://evil.example", "https://evil.example "] {
+                for next in [
+                    ".github.com/x",
+                    "(https://github.com/x)",
+                    "/https://github.com/x",
+                ] {
+                    if first.len() + 2 > cols {
+                        continue;
+                    }
+                    let mut bytes = indent.clone();
+                    bytes.extend(anchor(evil, first));
+                    bytes.extend_from_slice(b"\r\n");
+                    bytes.extend_from_slice(indent);
+                    bytes.extend(anchor(evil, next));
+                    let mut s = Screen::new(cols, 3);
+                    feed(&mut s, &bytes);
+                    let at = format!(
+                        "{cols} columns, {:?}, {first:?}, {next:?}",
+                        String::from_utf8_lossy(indent)
+                    );
+                    assert_eq!(lookup_verdict(&s, 0, 4), refused, "row 0, {at}");
+                    assert_eq!(lookup_verdict(&s, 1, 5), refused, "row 1, {at}");
+                }
+            }
+        }
+    }
+
+    // A mark that draws on the margin is text: the read does not cross it, so the host
+    // stops there, as it does to the eye.
+    let dotted = "https://evil.examplegithub.com/x";
+    let mut bytes = b"  ".to_vec();
+    bytes.extend(anchor(dotted, "https://evil.example \u{0323}"));
+    bytes.extend_from_slice(b"\r\n  ");
+    bytes.extend(anchor(dotted, "github.com/x"));
+    let mut s = Screen::new(30, 3);
+    feed(&mut s, &bytes);
+    assert_eq!(
+        lookup_verdict(&s, 0, 4),
+        refused,
+        "a mark on the margin, row 0"
+    );
+    assert_eq!(
+        lookup_verdict(&s, 1, 4),
+        refused,
+        "a mark on the margin, row 1"
+    );
+}
+
+#[test]
+fn consecutive_lines_holding_only_the_same_url_read_as_one_link() {
+    // Anchors are interned by URL, so these cells are those of one anchor broken
+    // across the line break, and the two lines hover as one link.
+    let url = "https://example.com/a";
+    let mut bytes = anchor(url, "docs");
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend(anchor(url, "docs"));
+    let mut s = Screen::new(20, 3);
+    feed(&mut s, &bytes);
+    let mut probe = LinkProbe::default();
+    assert_eq!(s.link_at(0, 1, &mut probe), Some(((0, 0), (1, 3))));
+    assert_eq!(s.link_at(1, 1, &mut probe), Some(((0, 0), (1, 3))));
+    assert_eq!(probe.verdict(), Some(Verdict::Open));
+
+    // Each line's label is read as its own link, so a host is not run on into the
+    // next line's scheme, with a margin between them or with the first label ending
+    // at the last column (18 columns).
+    for cols in [18, 40] {
+        for (url, label) in [
+            ("https://github.com", "https://github.com"),
+            ("https://github.com/x", "https://github.com/x"),
+        ] {
+            if label.len() > cols {
+                continue;
+            }
+            let mut bytes = anchor(url, label);
+            bytes.extend_from_slice(b"\r\n");
+            bytes.extend(anchor(url, label));
+            let mut s = Screen::new(cols, 3);
+            feed(&mut s, &bytes);
+            let at = format!("{label:?} at {cols} columns");
+            assert_eq!(lookup_verdict(&s, 0, 2), Some(Verdict::Open), "row 0, {at}");
+            assert_eq!(lookup_verdict(&s, 1, 2), Some(Verdict::Open), "row 1, {at}");
+        }
+    }
+    // And a link of its own on the next line is still checked.
+    let mut bytes = anchor("https://evil.example/x", "https://evil.example");
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend(anchor("https://evil.example/x", "https://github.com/x"));
+    let mut s = Screen::new(40, 3);
+    feed(&mut s, &bytes);
+    let refused = Some(Verdict::Refused(Refusal::LabelHost));
+    assert_eq!(lookup_verdict(&s, 0, 2), refused, "from the first line");
+    assert_eq!(lookup_verdict(&s, 1, 2), refused, "from the second line");
+}
+
+#[test]
+fn a_soft_wrapped_link_joins_across_wide_char_wrap_padding() {
+    // Width 15 leaves one column after "https://x.com/" (14 cols), so the wide glyph
+    // wraps to row 1 leaving a blank wrap-padding cell at (0, 14).
+    let mut s = Screen::new(15, 3);
+    feed(&mut s, "https://x.com/世a".as_bytes());
+    assert!(s.view_ends_in_wrap_padding(0));
+    let mut probe = LinkProbe::default();
+    let expected = ((0, 0), (1, 2));
+    assert_eq!(s.link_at(0, 5, &mut probe), Some(expected), "bare row 0");
+    assert_eq!(probe.url(), "https://x.com/世a");
+    assert_eq!(s.link_at(1, 0, &mut probe), Some(expected), "bare row 1");
+    assert_eq!(probe.url(), "https://x.com/世a");
+    assert_eq!(s.link_at(0, 14, &mut probe), None, "blank wrap padding");
+
+    let mut s = Screen::new(5, 3);
+    feed(&mut s, &anchor("https://x.com/w", "abcd世e"));
+    assert!(s.view_ends_in_wrap_padding(0));
+    let expected = ((0, 0), (1, 2));
+    assert_eq!(s.link_at(0, 2, &mut probe), Some(expected), "anchor row 0");
+    assert_eq!(s.link_at(1, 0, &mut probe), Some(expected), "anchor row 1");
+    assert_eq!(
+        s.view_anchor_row_cols(0, expected.0, expected.1, probe.anchor()),
+        Some((0, 3)),
+        "wrap padding column is not part of the anchor run"
+    );
+}
+
+#[test]
+fn a_soft_wrapped_bare_url_partly_scrolled_off_screen_still_resolves() {
+    let url = "https://example.com/aaaaabbbbbcccccddddd";
+    let mut s = Screen::new(16, 3);
+    feed(&mut s, format!("{url}\r\nline1").as_bytes());
+    // Row 0 of the URL ("https://example.") scrolled into history; display rows 0..=1
+    // show its remaining 24 characters (16 on row 0, 8 on row 1).
+    let mut probe = LinkProbe::default();
+    assert_eq!(s.link_at(0, 3, &mut probe), Some(((0, 0), (1, 7))));
+    assert_eq!(probe.url(), url);
+    assert_eq!(s.link_at(1, 2, &mut probe), Some(((0, 0), (1, 7))));
+    assert_eq!(probe.url(), url);
+
+    // Scrolled up so the URL starts on display row 1 and its last row sits below the
+    // viewport: the URL is still complete and the span clips to the visible bottom.
+    let mut s = Screen::new(16, 2);
+    feed(&mut s, format!("top\r\n{url}\r\nend").as_bytes());
+    s.scroll_view_up(3);
+    assert_eq!(s.link_at(1, 4, &mut probe), Some(((1, 0), (1, 15))));
+    assert_eq!(probe.url(), url);
+}

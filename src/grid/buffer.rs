@@ -285,6 +285,10 @@ pub(super) struct Row {
     /// The invariant: true only while the text that wrapped is still the text in the
     /// final column. Every write or erase reaching that column clears it.
     pub(super) wrapped: bool,
+    /// Whether any cell on this row has received a hyperlink since the row was last
+    /// cleared. Conservative: partial erases leave it set, while false guarantees no
+    /// cell carries a link so adjacent linkless rows are skipped in O(1).
+    pub(super) has_link: bool,
 }
 
 impl Row {
@@ -293,6 +297,7 @@ impl Row {
             cells: vec![cell; cols],
             combining: Marks::default(),
             wrapped: false,
+            has_link: cell.link.is_set(),
         }
     }
 
@@ -305,6 +310,7 @@ impl Row {
             cells: Vec::new(),
             combining: Marks::default(),
             wrapped: false,
+            has_link: false,
         }
     }
 
@@ -351,6 +357,7 @@ impl Row {
         }
         self.combining.clear();
         self.wrapped = false;
+        self.has_link = blank.link.is_set();
     }
 
     /// The heap this row holds: its cells and its combining side table, at
@@ -460,12 +467,19 @@ impl Row {
     /// with blanks, and set the soft-wrap link. Reuses the existing cell allocation so a
     /// reflow recycles rows instead of allocating fresh. Combining marks are cleared; the
     /// caller re-adds any the new columns carry.
-    pub(super) fn refill(&mut self, cols: usize, cells: &[PackedCell], wrapped: bool) {
+    pub(super) fn refill(
+        &mut self,
+        cols: usize,
+        cells: &[PackedCell],
+        wrapped: bool,
+        has_link: bool,
+    ) {
         self.cells.clear();
         self.cells.extend_from_slice(cells);
         self.cells.resize(cols, PackedCell::BLANK);
         self.combining.clear();
         self.wrapped = wrapped;
+        self.has_link = has_link;
     }
 }
 
@@ -520,11 +534,12 @@ pub(super) fn take_row(
     cols: usize,
     cells: &[PackedCell],
     wrapped: bool,
+    has_link: bool,
 ) -> Row {
     let mut row = pool
         .pop()
         .unwrap_or_else(|| Row::filled(cols, PackedCell::BLANK));
-    row.refill(cols, cells, wrapped);
+    row.refill(cols, cells, wrapped, has_link);
     row
 }
 
@@ -663,6 +678,9 @@ impl Buffer {
             return;
         };
         *slot = cell;
+        if cell.link.is_set() {
+            r.has_link = true;
+        }
         if col + 1 == r.cells.len() {
             r.wrapped = false;
         }
@@ -712,6 +730,9 @@ impl Buffer {
         }
         r.combining
             .retain(|m| m.col < start_col || m.col >= end_col);
+        if pen.link.is_set() {
+            r.has_link = true;
+        }
         // As in `set_raw`: a run reaching the final column replaces whatever wrapped out
         // of it. The caller re-wraps this row if the run itself runs off the edge.
         if end_col >= r.cells.len() {
@@ -760,6 +781,9 @@ impl Buffer {
         }
         r.combining
             .retain(|mark| mark.col < start_col || mark.col >= end_col);
+        if pen.link.is_set() {
+            r.has_link = true;
+        }
         if end_col >= r.cells.len() {
             r.wrapped = false;
         }
@@ -1156,7 +1180,9 @@ impl Buffer {
             // re-keyed from per-row columns to the logical column.
             logical.cells.clear();
             logical.combining.clear();
+            let mut has_link = false;
             for (i, row) in old_rows.iter().enumerate().take(idx).skip(start) {
+                has_link |= row.has_link;
                 let base = logical.cells.len();
                 logical.cells.extend_from_slice(&row.cells);
                 for m in row.combining.iter() {
@@ -1186,7 +1212,7 @@ impl Buffer {
             if cells.is_empty() {
                 // An empty logical line is a bare newline: it still shows one blank row.
                 new_start.push(0);
-                new_stream.push(take_row(&mut pool, new_cols, &[], false));
+                new_stream.push(take_row(&mut pool, new_cols, &[], false, false));
                 continue;
             }
             let mut i = 0;
@@ -1226,8 +1252,8 @@ impl Buffer {
                     };
                 let wrapped = next_i < cells.len();
                 let mut row = match clipped {
-                    Some(leader) => take_row(&mut pool, new_cols, &[leader], wrapped),
-                    None => take_row(&mut pool, new_cols, chunk, wrapped),
+                    Some(leader) => take_row(&mut pool, new_cols, &[leader], wrapped, has_link),
+                    None => take_row(&mut pool, new_cols, chunk, wrapped, has_link),
                 };
                 for m in &logical.combining {
                     if m.col >= i && m.col < end {
@@ -1316,7 +1342,7 @@ impl Buffer {
             // idx >= live_end: a row below the cursor the shrunk screen cannot hold; dropped.
         }
         while lines_out.len() < new_rows {
-            lines_out.push_back(take_row(&mut pool, new_cols, &[], false));
+            lines_out.push_back(take_row(&mut pool, new_cols, &[], false, false));
         }
 
         self.scrollback = scrollback_out;
@@ -1375,6 +1401,7 @@ impl Buffer {
             r.cells.iter_mut().for_each(|c| *c = fill);
             r.combining.clear();
             r.wrapped = false;
+            r.has_link = fill.link.is_set();
         }
     }
 

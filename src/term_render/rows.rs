@@ -525,7 +525,20 @@ impl Painter<'_> {
         let Some(hover) = self.hover else {
             return;
         };
-        let Some((first, last)) = self.span_cols(hover.span, row) else {
+        let cols = if hover.link.is_set() {
+            self.screen
+                .view_anchor_row_cols(row, hover.span.start, hover.span.end, hover.link)
+        } else {
+            self.span_cols(hover.span, row).map(|(first, last)| {
+                let last = if row < hover.span.end.0 && self.screen.view_ends_in_wrap_padding(row) {
+                    last.saturating_sub(1).max(first)
+                } else {
+                    last
+                };
+                (first, last)
+            })
+        };
+        let Some((first, last)) = cols else {
             return;
         };
         let fg = self.cell_fg(self.cell(row, first));
@@ -1025,6 +1038,34 @@ mod tests {
         assert_eq!(rules[0].w, 3 * M.w, "and runs to the right edge");
         assert_eq!(rules[1].x, 0, "the second row starts at the left edge");
         assert_eq!(rules[1].w, 6 * M.w, "and runs to where the link ends");
+    }
+
+    #[test]
+    fn an_indented_multi_row_anchor_underlines_only_its_own_cells() {
+        let mut s = Screen::new(16, 4);
+        let url = "https://example.com/long";
+        let seq = format!(
+            "  \x1b]8;;{url}\x1b\\https://ex\x1b]8;;\x1b\\\r\n\
+             \x20 \x1b]8;;{url}\x1b\\ample.com/\x1b]8;;\x1b\\\r\n\
+             \x20 \x1b]8;;{url}\x1b\\long\x1b]8;;\x1b\\"
+        );
+        feed(&mut s, seq.as_bytes());
+        let mut probe = crate::grid::LinkProbe::default();
+        let (start, end) = s.link_at(1, 5, &mut probe).expect("multi-row anchor");
+        let hover = LinkHover {
+            span: CellSpan { start, end },
+            link: probe.anchor(),
+            verdict: probe.verdict().expect("verdict"),
+        };
+        let list = build_display_list(&FrameInputs {
+            hover: Some(hover),
+            ..inputs(&s, &Theme::default())
+        });
+        let drawn = rules(&list);
+        assert_eq!(drawn.len(), 3, "one rule per row: {drawn:?}");
+        assert_eq!((drawn[0].x, drawn[0].w), (2 * M.w, 10 * M.w), "row 0");
+        assert_eq!((drawn[1].x, drawn[1].w), (2 * M.w, 10 * M.w), "row 1");
+        assert_eq!((drawn[2].x, drawn[2].w), (2 * M.w, 4 * M.w), "row 2");
     }
 
     #[test]

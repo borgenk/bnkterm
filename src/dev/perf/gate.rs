@@ -364,6 +364,7 @@ fn link_preview_scenario() -> Result<Sample> {
     };
     let hover = LinkHover {
         span: CellSpan { start, end },
+        link: probe.anchor(),
         verdict,
     };
 
