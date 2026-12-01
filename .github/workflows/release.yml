@@ -24,6 +24,12 @@ jobs:
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions@sha256:9c6819dd59d5170dc5bdd9ceeb61dcb69e9429ae9f9c70b5554b34e905aaa54c # freedesktop-25.08
       options: --privileged
+      # The image ships its runtimes in a lower overlayfs layer. Updating one
+      # renames a directory out of that layer, which fails with EXDEV on hosts
+      # whose overlayfs has redirect_dir off. A volume puts the installation on
+      # the host filesystem, and Docker fills it from the image on first mount.
+      volumes:
+        - flatpak:/var/lib/flatpak
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
