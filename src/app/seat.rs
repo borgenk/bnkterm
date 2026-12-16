@@ -334,6 +334,7 @@ impl State {
             // loop's outbox drain owns the clipboard.
             WindowAction::Copy => self.tabs.active_mut().copy_selection(),
             WindowAction::Paste => self.paste_from(Transport::Clipboard)?,
+            WindowAction::Detach => self.tabs.active_mut().report_detach()?,
         }
         Ok(())
     }

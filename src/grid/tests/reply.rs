@@ -261,6 +261,32 @@ fn focus_events_are_reported_only_to_a_program_that_asked() {
 }
 
 #[test]
+fn a_detach_is_reported_only_to_a_program_that_asked() {
+    // A shell or an editor would read the report as stray input.
+    let mut s = Screen::new(10, 2);
+    s.report_detach();
+    assert!(s.take_responses().is_empty(), "nobody asked");
+
+    feed(&mut s, b"\x1b[?4307h");
+    assert!(s.detach_reports());
+    s.report_detach();
+    assert_eq!(s.take_responses(), DETACH_REPORT);
+    assert_eq!(DETACH_REPORT, format!("\x1b[?{DETACH_MODE};1n").as_bytes());
+
+    // A soft reset leaves reporting modes alone, and a hard reset leaves nothing.
+    feed(&mut s, b"\x1b[!p");
+    assert!(s.detach_reports());
+    feed(&mut s, b"\x1bc");
+    assert!(!s.detach_reports());
+    s.report_detach();
+    assert!(s.take_responses().is_empty());
+
+    feed(&mut s, b"\x1b[?4307h\x1b[?4307l");
+    s.report_detach();
+    assert!(s.take_responses().is_empty(), "turned back off");
+}
+
+#[test]
 fn every_reply_near_the_cap_is_whole_or_absent() {
     // The reply budget is checked once per answer: one that starts under the cap is
     // written whole, and past it nothing is written. Several answers are built in pieces,
@@ -440,6 +466,7 @@ fn every_mode_reports_what_setting_and_resetting_it_did() {
         ("?", 2026),
         ("?", 2027),
         ("?", 2048),
+        ("?", DETACH_MODE),
     ];
     for &(prefix, mode) in modes {
         let mut s = Screen::new(10, 4);

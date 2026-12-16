@@ -11,11 +11,16 @@
 //!   Normal ──Ctrl+A──▶ Leader ──w──▶ Tabs ⟲  (↑/↓ switch, shift+↑/↓ reorder)
 //!     ▲                  │  c new         │
 //!     │                  │  x close       │
+//!     │                  │  d detach      │
 //!     └── esc / other ───┴── esc / enter ─┘
 //!
 //!   Ctrl+A Ctrl+A ─▶ send a literal Ctrl+A to the child (the escape hatch, so
 //!                    readline's beginning-of-line is still reachable).
 //! ```
+//!
+//! Detach is for a tab whose program shows a session and asked to be told: the key is
+//! reported to that program, which lets go of the session and exits. In any other tab
+//! it does nothing, and the overlay leaves it out.
 //!
 //! Holding Ctrl through a command key is the same as releasing it first: `Ctrl+A
 //! Ctrl+C` opens a tab exactly as `Ctrl+A c` does. Typing the sequence fast is how
@@ -71,6 +76,9 @@ pub(crate) enum WindowAction {
     Copy,
     /// Paste the clipboard into the active tab.
     Paste,
+    /// Tell the program in the active tab that the user asked to detach, if it asked to
+    /// be told. The tab itself is left as it is.
+    Detach,
 }
 
 /// Which way along the strip an action travels: toward index 0, or toward the end.
@@ -193,6 +201,10 @@ pub(crate) fn advance(mode: KeyMode, key: Key, mods: Mods) -> (KeyMode, Disposit
                     KeyMode::Normal,
                     Disposition::Consumed(Some(WindowAction::CloseTab)),
                 ),
+                Some('d') => (
+                    KeyMode::Normal,
+                    Disposition::Consumed(Some(WindowAction::Detach)),
+                ),
                 // Escape, an arrow, or any unbound key cancels the one-shot leader
                 // and is swallowed (the overlay vanishing is the signal it did).
                 _ => (KeyMode::Normal, Disposition::Consumed(None)),
@@ -231,15 +243,27 @@ pub(crate) fn advance(mode: KeyMode, key: Key, mods: Mods) -> (KeyMode, Disposit
 /// clusters (ASCII plus the arrows) so the fixed-pitch
 /// [`crate::term_render::push_cell_text`] runs never break.
 const LEADER_LINES: &[&str] = &["w tabs   c new   x close   esc cancel"];
+const LEADER_DETACH_LINES: &[&str] = &["w tabs   c new   x close   d detach   esc cancel"];
 const TABS_LINES: &[&str] = &["↑↓ switch   shift+↑↓ reorder   esc done"];
 
-/// Append the mode indicator to `out`: a darkened rounded panel, then the mode's
-/// hint line centered on the surface. Nothing is drawn in `Normal` mode, so a
-/// passthrough frame is byte-identical to one built without the overlay. Strings are
-/// drawn from the shared `strings` pool like every other run, so a steady overlaid
-/// frame stays allocation-free.
+/// The hint lines for an armed mode, and none for Normal. detach says whether the
+/// active tab's program takes the detach key, which is listed only when it does.
+pub(crate) fn hint(mode: KeyMode, detach: bool) -> &'static [&'static str] {
+    match mode {
+        KeyMode::Normal => &[],
+        KeyMode::Leader if detach => LEADER_DETACH_LINES,
+        KeyMode::Leader => LEADER_LINES,
+        KeyMode::Tabs => TABS_LINES,
+    }
+}
+
+/// Append the mode indicator to out: a darkened rounded panel, then the hint lines
+/// centered on the surface. Nothing is drawn for no lines, so a passthrough frame is
+/// byte-identical to one built without the overlay. Strings are drawn from the shared
+/// strings pool like every other run, so a steady overlaid frame stays
+/// allocation-free.
 pub(crate) fn paint_overlay(
-    mode: KeyMode,
+    lines: &[&str],
     out: &mut DisplayList,
     strings: &mut Vec<String>,
     metrics: CellMetrics,
@@ -247,12 +271,7 @@ pub(crate) fn paint_overlay(
     surface_w: i32,
     surface_h: i32,
 ) {
-    let lines: &[&str] = match mode {
-        KeyMode::Normal => return,
-        KeyMode::Leader => LEADER_LINES,
-        KeyMode::Tabs => TABS_LINES,
-    };
-    if metrics.w <= 0 || metrics.h <= 0 {
+    if lines.is_empty() || metrics.w <= 0 || metrics.h <= 0 {
         return;
     }
 
@@ -463,6 +482,17 @@ mod tests {
                 Disposition::Consumed(Some(WindowAction::CloseTab))
             )
         );
+        // Detach is one-shot like the tab commands. Whether the tab's program takes
+        // it is the app's to know.
+        for mods in [Mods::NONE, Mods::CTRL] {
+            assert_eq!(
+                advance(KeyMode::Leader, Key::plain('d'), mods),
+                (
+                    KeyMode::Normal,
+                    Disposition::Consumed(Some(WindowAction::Detach))
+                )
+            );
+        }
         // Ctrl is folded away too: a command typed before the leader's Ctrl comes
         // back up is the same command.
         assert_eq!(
@@ -580,11 +610,21 @@ mod tests {
     }
 
     #[test]
+    fn the_leader_hint_lists_detach_only_for_a_tab_that_takes_it() {
+        let listed = |lines: &[&str]| lines.iter().any(|line| line.contains("detach"));
+        assert!(listed(hint(KeyMode::Leader, true)));
+        assert!(!listed(hint(KeyMode::Leader, false)));
+        // The other modes say the same either way.
+        assert_eq!(hint(KeyMode::Tabs, true), hint(KeyMode::Tabs, false));
+        assert!(hint(KeyMode::Normal, true).is_empty());
+    }
+
+    #[test]
     fn normal_mode_draws_no_overlay() {
         let mut out = Vec::new();
         let mut strings = Vec::new();
         paint_overlay(
-            KeyMode::Normal,
+            hint(KeyMode::Normal, false),
             &mut out,
             &mut strings,
             METRICS,
@@ -601,7 +641,7 @@ mod tests {
         let mut strings = Vec::new();
         let theme = Theme::default();
         paint_overlay(
-            KeyMode::Tabs,
+            hint(KeyMode::Tabs, false),
             &mut out,
             &mut strings,
             METRICS,

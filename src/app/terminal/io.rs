@@ -198,6 +198,18 @@ impl TerminalCore {
         Ok(())
     }
 
+    /// The user asked to detach. A program that shows a session and asked to be told
+    /// is told now; in any other tab nothing is sent.
+    pub(in crate::app) fn report_detach(&mut self) -> Result<()> {
+        self.screen.report_detach();
+        self.flush_responses()
+    }
+
+    /// Whether the program in this tab takes the detach key.
+    pub(in crate::app) fn reports_detach(&self) -> bool {
+        self.screen.detach_reports()
+    }
+
     /// Paste `bytes` as input: bracketed when the program asked for it (`?2004`), always
     /// filtered, and snapped to the live bottom like typing.
     pub(in crate::app) fn paste(&mut self, bytes: Vec<u8>) -> Result<()> {
@@ -966,6 +978,53 @@ mod tests {
             "done",
             "the shell's last output arrived before the end"
         );
+    }
+
+    #[test]
+    fn the_detach_key_reaches_only_a_program_that_asked_for_it() {
+        // The child reports the twelve bytes it was sent. Pressed in a tab whose program
+        // never asked, the key sends nothing, so those are the two pasted letters and
+        // then the one report from after the program asked.
+        let mut core = core_80x24(false);
+        let script =
+            "stty raw -echo; echo ready; head -c 12 | od -An -tx1 | tr -d ' \\n'; echo; sleep 1";
+        if core.spawn_program(&["/bin/sh", "-c", script]).is_err() {
+            eprintln!("pty spawn unavailable in this environment; skipping");
+            return;
+        }
+        let screen_has = |core: &TerminalCore, needle: &str| {
+            (0..24).any(|row| core.row_string(row).contains(needle))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !screen_has(&core, "ready") {
+            assert!(Instant::now() < deadline, "the child never came up");
+            let _ = core.pump(1 << 20, Instant::now() + Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(!core.reports_detach());
+        core.report_detach().expect("report");
+        core.paste(b"ab".to_vec()).expect("paste");
+        core.feed_test_bytes(b"\x1b[?4307h");
+        assert!(core.reports_detach());
+        core.report_detach().expect("report");
+
+        let report: String = crate::grid::DETACH_REPORT
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let expected = format!("6162{report}");
+        while !screen_has(&core, &expected) {
+            assert!(
+                Instant::now() < deadline,
+                "the child was sent something else: {:?}",
+                (0..24).map(|row| core.row_string(row)).collect::<Vec<_>>()
+            );
+            core.pump_writes().expect("write");
+            let _ = core.pump(1 << 20, Instant::now() + Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = core.into_child();
     }
 
     #[test]

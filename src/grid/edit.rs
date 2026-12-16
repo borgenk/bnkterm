@@ -601,6 +601,7 @@ impl Screen {
             (true, 1006) => &mut self.mouse.sgr,
             (true, 2004) => &mut self.bracketed_paste,
             (true, 2026) => &mut self.synchronized,
+            (true, DETACH_MODE) => &mut self.detach_reports,
             _ => return None,
         })
     }

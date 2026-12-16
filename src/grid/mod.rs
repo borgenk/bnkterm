@@ -79,6 +79,13 @@ use std::rc::Rc;
 /// later (phase 4); the alternate screen keeps none.
 pub(crate) const DEFAULT_SCROLLBACK: usize = 10_000;
 
+/// The private mode a program sets to be told when the user asks to detach.
+pub(crate) const DETACH_MODE: u16 = 4307;
+
+/// What the program is sent when the user asks: the mode's number as a private status
+/// report, then the action, of which detaching is the first and only one.
+pub const DETACH_REPORT: &[u8] = b"\x1b[?4307;1n";
+
 /// The index of a line in the unbounded stream of everything the child has printed:
 /// history first (oldest at 0), then the live screen. Unlike a display row it does not
 /// move when the screen scrolls — output pushes a row up out of the live screen and
@@ -1237,6 +1244,9 @@ pub struct Screen {
     /// In-band resize (`?2048`): the child wants the new size as an escape sequence,
     /// not only as a SIGWINCH.
     in_band_resize: bool,
+    /// Detach reporting, private mode 4307: the child shows a session it can let go of,
+    /// and wants to be told when the user asks it to.
+    detach_reports: bool,
     /// The window's size in pixels, carried by the in-band resize report. The grid has no
     /// other use for pixels and never computes them; the app sets this.
     pixel_size: (u32, u32),
@@ -1357,6 +1367,7 @@ impl Screen {
             bell: false,
             focus_events: false,
             in_band_resize: false,
+            detach_reports: false,
             pixel_size: (0, 0),
         }
     }

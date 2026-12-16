@@ -202,6 +202,19 @@ impl Screen {
         self.respond(if focused { b"\x1b[I" } else { b"\x1b[O" });
     }
 
+    /// Whether the child asked to be told when the user wants to detach.
+    pub fn detach_reports(&self) -> bool {
+        self.detach_reports
+    }
+
+    /// Tell the child the user asked to detach, if it asked to be told. Silent otherwise:
+    /// the report is nothing a shell or an editor would know what to do with.
+    pub fn report_detach(&mut self) {
+        if self.detach_reports {
+            self.respond(DETACH_REPORT);
+        }
+    }
+
     /// XTVERSION (`CSI > 0 q`): "what terminal are you?" Answered `DCS > | bnkterm <ver> ST`.
     ///
     /// This does not get us onto anyone's allowlist — the CLIs that gate features on a

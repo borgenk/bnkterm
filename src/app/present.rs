@@ -947,7 +947,7 @@ impl State {
             // The leader-mode indicator draws over the grid and bar (last wins in
             // list order); it is nothing at all in Normal mode.
             crate::keymode::paint_overlay(
-                self.key_mode,
+                crate::keymode::hint(self.key_mode, self.tabs.active().reports_detach()),
                 out,
                 strings,
                 self.layout.terminal.metrics,
