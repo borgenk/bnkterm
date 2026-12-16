@@ -574,6 +574,13 @@ impl Parser {
         true
     }
 
+    /// Whether an escape sequence, a control string or a multibyte character is partly
+    /// read. Between sequences the bytes that follow mean the same to every parser;
+    /// within one they complete what only this parser has seen the start of.
+    pub fn mid_sequence(&self) -> bool {
+        self.state != State::Ground || self.utf8_remaining > 0
+    }
+
     /// Feed one byte.
     pub fn advance<P: Perform>(&mut self, p: &mut P, byte: u8) {
         // Mid-UTF-8 (only possible in Ground): consume a continuation byte, or,
@@ -2359,5 +2366,47 @@ mod tests {
             out, b"\x1b[4:3m",
             "which is exactly what the round trip catches"
         );
+    }
+    #[test]
+    fn a_parser_is_mid_sequence_until_the_sequence_ends() {
+        // Each prefix stops inside something only its end makes whole.
+        for prefix in [
+            &b"\x1b"[..],
+            b"\x1b(",
+            b"\x1b[",
+            b"\x1b[3",
+            b"\x1b[38;5",
+            b"\x1b[1 ",
+            b"\x1b]0;half a title",
+            b"\x1bP1$r",
+            b"\x1bPq#0;2;0;0;0",
+            b"\x1b_Gpayload",
+            b"\xe2",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98",
+        ] {
+            let mut parser = Parser::new();
+            let mut recorder = Recorder::default();
+            assert!(!parser.mid_sequence());
+            parser.advance_bytes(&mut recorder, prefix);
+            assert!(parser.mid_sequence(), "{prefix:?}");
+            // CAN gives the sequence up.
+            parser.advance_bytes(&mut recorder, b"\x18");
+            assert!(!parser.mid_sequence(), "{prefix:?} then CAN");
+        }
+        for whole in [
+            &b"text"[..],
+            b"\x1b[31m",
+            b"\x1b]0;title\x07",
+            b"\x1b]0;title\x1b\\",
+            b"\x1bP1$rq\x1b\\",
+            b"\x1b7",
+            b"\xe2\x82\xac",
+            b"\r\n",
+        ] {
+            let mut parser = Parser::new();
+            parser.advance_bytes(&mut Recorder::default(), whole);
+            assert!(!parser.mid_sequence(), "{whole:?}");
+        }
     }
 }

@@ -67,7 +67,7 @@ use crate::platform::protocol::{
 use crate::platform::wire::{Arg, Message};
 use crate::platform::xkb::Xkb;
 use crate::pty;
-use crate::pty::{EnvVar, Launch, Target};
+use crate::pty::{Launch, Target};
 use crate::render::gpu::TextGamma;
 use crate::term_render::CellMetrics;
 
@@ -185,7 +185,7 @@ fn shell_launch(
     integration: Option<&crate::shell_integration::Session>,
     on_host: bool,
 ) -> Launch {
-    let mut env = terminal_env();
+    let mut env = pty::terminal_env();
     let mut argv = vec![shell];
     if let Some(session) = integration {
         argv.extend_from_slice(session.shell_args());
@@ -196,27 +196,6 @@ fn shell_launch(
     } else {
         Launch::new(argv, Target::Local).with_env(env)
     }
-}
-
-/// The terminal's side of every shell's environment: what it can do and what it is.
-fn terminal_env() -> Vec<EnvVar> {
-    let set = |name: &'static str, value: &str| EnvVar {
-        name,
-        value: Some(value.to_string()),
-    };
-    vec![
-        set("TERM", "xterm-256color"),
-        set("COLORTERM", "truecolor"),
-        // Who we are. Nothing consumes this yet: the CLIs that sniff `TERM_PROGRAM` match it
-        // against a hardcoded list, and bnkterm is on nobody's. It is still what a terminal
-        // is supposed to say.
-        set("TERM_PROGRAM", "bnkterm"),
-        set("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
-        // Hyperlink support in most JS CLIs is decided by terminal name, from a fixed
-        // allowlist, with no capability query for OSC 8. `FORCE_HYPERLINK` is the one way
-        // past it, and bnkterm does render OSC 8 (see `grid::Screen::set_hyperlink`).
-        set("FORCE_HYPERLINK", "1"),
-    ]
 }
 
 /// `--demo`: open the window on the static styled grid, without a PTY. It is the same grid

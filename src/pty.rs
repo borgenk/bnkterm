@@ -66,6 +66,26 @@ pub struct Launch {
     env: Vec<EnvVar>,
 }
 
+/// The terminal's side of every shell's environment: what it can do and what it is.
+pub fn terminal_env() -> Vec<EnvVar> {
+    let set = |name: &'static str, value: &str| EnvVar {
+        name,
+        value: Some(value.to_string()),
+    };
+    vec![
+        set("TERM", "xterm-256color"),
+        set("COLORTERM", "truecolor"),
+        // Programs that read TERM_PROGRAM match it against a fixed list that does not
+        // include bnkterm. It is still what a terminal is expected to set.
+        set("TERM_PROGRAM", "bnkterm"),
+        set("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        // Most JavaScript CLIs decide hyperlink support by terminal name, from a fixed
+        // list, and OSC 8 has no capability query. FORCE_HYPERLINK overrides the list,
+        // and bnkterm renders OSC 8.
+        set("FORCE_HYPERLINK", "1"),
+    ]
+}
+
 impl Launch {
     pub fn new(argv: Vec<String>, target: Target) -> Self {
         Self {
@@ -478,6 +498,13 @@ impl PollSet {
         self.push(fd, ffi::POLLOUT)
     }
 
+    /// Register fd for hangup and error notification alone, which arrive whatever is
+    /// asked for. For a descriptor whose pending data is being left unread: the slot
+    /// reads as ready only once the other end is gone.
+    pub fn add_hangup(&mut self, fd: RawFd) -> usize {
+        self.push(fd, 0)
+    }
+
     fn push(&mut self, fd: RawFd, events: c_short) -> usize {
         let slot = self.fds.len();
         self.fds.push(ffi::PollFd {
@@ -527,14 +554,14 @@ const TIOCSWINSZ: c_ulong = 0x5414;
 /// and are pinned in the tests.
 const SIGRTMAX: c_int = 64;
 const SIG_DFL: usize = 0;
-const SIG_SETMASK: c_int = 2;
+pub(crate) const SIG_SETMASK: c_int = 2;
 
 /// `IUTF8` (`termios.h` `c_iflag`): marks tty input as UTF-8 so a cooked-mode ERASE
 /// deletes a whole multibyte character rather than one byte (see [`enable_iutf8`]).
 /// `TCSANOW` applies a `tcsetattr` immediately. `NCCS` is the control-char array
 /// length in `struct termios`.
 const IUTF8: u32 = 0o40000;
-const TCSANOW: c_int = 0;
+pub(crate) const TCSANOW: c_int = 0;
 const NCCS: usize = 32;
 /// `ICANON` and `ECHO` (`termios.h` `c_lflag`): the line editor and the echo of what
 /// is typed. Read together they classify the tty (see [`TtyMode`]); their values are
@@ -551,11 +578,11 @@ const ECHILD: c_int = 10;
 /// `struct winsize` (`sys/ioctl.h`): the cell dimensions a `TIOCSWINSZ` carries.
 /// The pixel fields are left zero; programs that care read the cell counts.
 #[repr(C)]
-struct Winsize {
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
+pub(crate) struct Winsize {
+    pub(crate) ws_row: u16,
+    pub(crate) ws_col: u16,
+    pub(crate) ws_xpixel: u16,
+    pub(crate) ws_ypixel: u16,
 }
 
 /// `sigset_t` (`signal.h`), Linux generic ABI: a flat 1024-bit mask, declared by the C
@@ -564,8 +591,8 @@ struct Winsize {
 /// allocate. The size is pinned in the tests, because handing `sigprocmask` a mask
 /// smaller than it expects would let it read past the end of ours.
 #[repr(C)]
-struct SigSet {
-    words: [c_ulong; 16],
+pub(crate) struct SigSet {
+    pub(crate) words: [c_ulong; 16],
 }
 
 /// `struct termios` (`termios.h`), Linux generic ABI: four flag words, the line
@@ -573,7 +600,8 @@ struct SigSet {
 /// field only to read the current settings, set `IUTF8` in `c_iflag`, and write
 /// them back; the size is pinned in the tests against the C ABI.
 #[repr(C)]
-struct Termios {
+#[derive(Clone, Copy)]
+pub(crate) struct Termios {
     c_iflag: u32,
     c_oflag: u32,
     c_cflag: u32,
@@ -590,9 +618,9 @@ unsafe extern "C" {
     fn unlockpt(fd: c_int) -> c_int;
     fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: usize) -> c_int;
     fn fork() -> c_int;
-    fn setsid() -> c_int;
+    pub(crate) fn setsid() -> c_int;
     fn signal(signum: c_int, handler: usize) -> usize;
-    fn sigprocmask(how: c_int, set: *const SigSet, oldset: *mut SigSet) -> c_int;
+    pub(crate) fn sigprocmask(how: c_int, set: *const SigSet, oldset: *mut SigSet) -> c_int;
     /// `execve`, not `execvp`: the `p` variant searches `$PATH` and may allocate, so it
     /// is not async-signal-safe and has no business in a post-fork child.
     /// [`resolve_program`] does the search in the parent instead.
@@ -607,8 +635,8 @@ unsafe extern "C" {
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     #[cfg(test)]
     fn pipe(pipefd: *mut c_int) -> c_int;
-    fn tcgetattr(fd: c_int, termios: *mut Termios) -> c_int;
-    fn tcsetattr(fd: c_int, actions: c_int, termios: *const Termios) -> c_int;
+    pub(crate) fn tcgetattr(fd: c_int, termios: *mut Termios) -> c_int;
+    pub(crate) fn tcsetattr(fd: c_int, actions: c_int, termios: *const Termios) -> c_int;
     fn _exit(code: c_int) -> !;
 }
 
@@ -642,7 +670,7 @@ fn child_environment(changes: &[EnvVar]) -> Result<Vec<CString>> {
 
 /// [`ffi::errno_error`] in this module's error type: the fd layer carries the
 /// platform's, and the terminal core sees the crate's.
-fn errno_error(what: &str) -> Error {
+pub(crate) fn errno_error(what: &str) -> Error {
     ffi::errno_error(what).into()
 }
 
