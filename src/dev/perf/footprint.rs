@@ -2,16 +2,14 @@
 //! weighs the grid's containers ([`Screen::storage_bytes`]), which is exact and identical
 //! on every machine, so it gates against `stats/footprint.txt` at equality.
 
-use crate::dev::perf::{
-    BENCH_COLS, BENCH_ROWS, corpus, ensure_parent, parse_rows, ratio_pct, read_if_present,
-};
+use crate::dev::perf::{BENCH_COLS, BENCH_ROWS, corpus, ensure_parent, ratio_pct, read_counts};
 use crate::error::{Error, Result};
 use crate::grid::Screen;
 use crate::vt::Parser;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-pub(super) const FOOTPRINT_PATH: &str = "stats/footprint.txt";
+const FOOTPRINT_PATH: &str = "stats/footprint.txt";
 
 /// Bytes of stream generated per footprint scenario. One pass of this fills the
 /// ring for the denser corpora and two or three do for the rest, so the fill loop
@@ -97,7 +95,7 @@ fn weigh(name: &'static str, screen: &Screen) -> Footprint {
 /// Print the footprint table against its baseline and return what grew, saving the
 /// new numbers when asked.
 pub(super) fn gate_footprints(footprints: &[Footprint], save: bool) -> Result<Vec<&'static str>> {
-    let Some(baseline) = load_footprints(FOOTPRINT_PATH)? else {
+    let Some(baseline) = read_counts(FOOTPRINT_PATH, "footprint")? else {
         write_footprints(FOOTPRINT_PATH, footprints)?;
         print_footprints(footprints, &HashMap::new());
         println!("\nNo footprint baseline existed; wrote {FOOTPRINT_PATH}. Commit it.");
@@ -169,17 +167,4 @@ fn write_footprints(path: &str, footprints: &[Footprint]) -> Result<()> {
         let _ = writeln!(text, "{}\t{}", f.name, f.bytes);
     }
     std::fs::write(path, text).map_err(|e| Error::msg(format!("write {path}: {e}")))
-}
-
-/// Load a footprint baseline into a name -> bytes map, or `None` if it does not exist.
-fn load_footprints(path: &str) -> Result<Option<HashMap<String, u64>>> {
-    let Some(text) = read_if_present(path)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        parse_rows::<1>(&text, "footprint")?
-            .into_iter()
-            .map(|(name, [bytes])| (name, bytes))
-            .collect(),
-    ))
 }

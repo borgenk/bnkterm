@@ -1,14 +1,15 @@
-//! `--perf`: the speed and allocation gate. Each scenario is a hot-path microbenchmark
-//! timed as the best of [`GATE_ROUNDS`] rounds and its allocations counted over
-//! [`COUNTED_OPS`] ops, then compared against `stats/baseline.txt`. [`run`] also runs the
-//! footprint gate beside it.
+//! The --perf gate on speed and allocations. Each scenario is a hot-path microbenchmark:
+//! its time is the best of GATE_ROUNDS rounds, and its allocations and instructions are
+//! counted over COUNTED_OPS ops. Time and allocations are compared against
+//! stats/baseline.txt and instructions against stats/instructions.txt. The run also
+//! gates the grid's footprint.
 
 use crate::color::Theme;
-use crate::dev::perf::footprint::{FOOTPRINT_PATH, gate_footprints, measure_footprints};
+use crate::dev::perf::footprint::{gate_footprints, measure_footprints};
 use crate::dev::perf::instructions::Counter;
 use crate::dev::perf::{
     BENCH_COLS, BENCH_ROWS, METRICS, RENDER_FONT_PX, corpus, ensure_parent, parse_rows,
-    plain_frame, ratio_pct, read_if_present,
+    plain_frame, ratio_pct, read_counts, read_if_present,
 };
 use crate::dev::{alloc, flags};
 use crate::error::{Error, Result};
@@ -27,12 +28,24 @@ use std::hint::black_box;
 use std::time::Instant;
 
 const BASELINE_PATH: &str = "stats/baseline.txt";
+/// The baseline of instructions per op. It is a file of its own because only a run the
+/// kernel lets count can write it, and a run that counts and finds none writes one.
+const INSTRUCTIONS_PATH: &str = "stats/instructions.txt";
 const LATEST_PATH: &str = "data/latest.txt";
 
-/// A scenario counts as a regression when it is at least this much slower than the
-/// baseline. Wide enough to absorb timing noise, tight enough to catch the
-/// order-of-magnitude regressions this exists for.
-const REGRESSION_RATIO: f64 = 1.10;
+/// A scenario regresses on instructions when it retires at least this much more than the
+/// baseline. One binary repeats its count within 0.2% on most scenarios and within 1.8%
+/// on the link lookups, and an edit elsewhere in the program has moved a count 0.5%
+/// through inlining alone. Three percent clears the two together.
+const INSTRUCTION_RATIO: f64 = 1.03;
+
+/// A scenario regresses on time when it is at least this much slower than the baseline.
+/// Where its code lands in the binary has moved a scenario's time 12% to 16% while it
+/// did the same work, and the clock speed of the core moves it another 4%, so a tighter
+/// ratio fails builds that do no more work. Time is compared for what the count cannot
+/// see: cache misses, mispredicted branches, time spent in the kernel, and a copy that
+/// grows under one instruction.
+const TIME_RATIO: f64 = 1.25;
 
 /// Bytes per gate parse chunk (one "op").
 const CHUNK: usize = 8 * 1024;
@@ -81,22 +94,20 @@ pub fn run(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
     }
     let samples = measure()?;
     write_samples(LATEST_PATH, &samples)?;
-    let mut regressed = gate_samples(&samples, save)?;
+    let Compared {
+        mut regressed,
+        on_instructions,
+    } = gate_samples(&samples, save, BASELINE_PATH, INSTRUCTIONS_PATH)?;
     regressed.extend(gate_footprints(&measure_footprints()?, save)?);
 
     if save {
-        println!("\nUpdated baselines at {BASELINE_PATH} and {FOOTPRINT_PATH}.");
+        println!("\nSaved the current numbers as the baselines under stats/.");
         return Ok(());
     }
     if regressed.is_empty() {
-        let exact = if alloc::ENABLED {
-            "allocations and footprint"
-        } else {
-            "footprint"
-        };
         println!(
-            "\nNo regressions (speed within {:.0}%, {exact} exact). Latest written to {LATEST_PATH}.",
-            (REGRESSION_RATIO - 1.0) * 100.0
+            "\nNo regressions ({}). Latest written to {LATEST_PATH}.",
+            rules_held(on_instructions)
         );
         Ok(())
     } else {
@@ -107,35 +118,90 @@ pub fn run(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
     }
 }
 
-/// Print the timing table against its baseline and return what regressed, saving
-/// the new numbers when asked. A first run has nothing to compare against, so it
-/// establishes the baseline and reports no regression.
-fn gate_samples(samples: &[Sample], save: bool) -> Result<Vec<&'static str>> {
-    let Some(baseline) = load_baseline(BASELINE_PATH)? else {
-        save_baseline(samples)?;
-        print_table(samples, &HashMap::new(), alloc::ENABLED);
-        println!("\nNo baseline existed; wrote {BASELINE_PATH}. Commit it to compare future runs.");
-        return Ok(Vec::new());
-    };
-    let regressed = print_table(samples, &baseline, alloc::ENABLED);
-    if save {
-        save_baseline(samples)?;
-        return Ok(Vec::new());
+/// The rules a passing run held to, for its closing line. Instructions are named only
+/// when a scenario was compared on them, and allocations only in a build that counts
+/// them.
+fn rules_held(on_instructions: usize) -> String {
+    let mut rules = Vec::new();
+    if on_instructions > 0 {
+        rules.push(format!(
+            "instructions within {:.0}%",
+            (INSTRUCTION_RATIO - 1.0) * 100.0
+        ));
     }
-    Ok(regressed)
+    rules.push(format!("time within {:.0}%", (TIME_RATIO - 1.0) * 100.0));
+    rules.push(if alloc::ENABLED {
+        "allocations and footprint exact".to_string()
+    } else {
+        "footprint exact".to_string()
+    });
+    rules.join(", ")
 }
 
-/// Write `samples` as the new baseline. Refused unless this run counted allocations:
+/// What comparing the scenarios against their baselines found.
+#[derive(Default)]
+struct Compared {
+    /// The scenarios that regressed on a compared number.
+    regressed: Vec<&'static str>,
+    /// How many scenarios were compared on instructions: the run counted them and the
+    /// baseline holds a count.
+    on_instructions: usize,
+}
+
+/// Print the scenarios against their baselines and return what the comparison found,
+/// saving the new numbers when asked. Each of the two files stands alone: a run that
+/// finds one missing compares against the other and writes the missing one, and
+/// reports no regression on what it had nothing to compare with. The instruction file
+/// is written only by a run that counted, so a run the kernel refuses leaves it as it
+/// is.
+fn gate_samples(
+    samples: &[Sample],
+    save: bool,
+    baseline_path: &str,
+    instructions_path: &str,
+) -> Result<Compared> {
+    let counted = samples.iter().any(|s| s.instructions.is_some());
+    let baseline = load_baseline(baseline_path)?;
+    let instructions = read_counts(instructions_path, "instruction")?;
+    let (no_baseline, no_instructions) = (HashMap::new(), HashMap::new());
+    let (table, compared) = render_table(
+        samples,
+        baseline.as_ref().unwrap_or(&no_baseline),
+        instructions.as_ref().unwrap_or(&no_instructions),
+        alloc::ENABLED,
+    );
+    print!("{table}");
+    if save {
+        save_baseline(baseline_path, samples)?;
+        if counted {
+            write_instructions(instructions_path, samples)?;
+        } else {
+            println!("\nInstructions were not counted, so {instructions_path} was not written.");
+        }
+        return Ok(Compared::default());
+    }
+    if baseline.is_none() {
+        save_baseline(baseline_path, samples)?;
+        println!("\nNo baseline existed; wrote {baseline_path}. Commit it to compare future runs.");
+    }
+    if instructions.is_none() && counted {
+        write_instructions(instructions_path, samples)?;
+        println!("\nNo instruction baseline existed; wrote {instructions_path}.");
+    }
+    Ok(compared)
+}
+
+/// Write the samples as the new baseline. Refused unless this run counted allocations:
 /// the baseline would have no counts to compare against, and every later run would
 /// leave allocations ungated.
-fn save_baseline(samples: &[Sample]) -> Result<()> {
+fn save_baseline(path: &str, samples: &[Sample]) -> Result<()> {
     if !alloc::ENABLED {
         return Err(Error::msg(format!(
-            "refusing to write {BASELINE_PATH} without allocation counts; \
+            "refusing to write {path} without allocation counts; \
              build with --features perf-alloc (`make perf-save` does)"
         )));
     }
-    write_samples(BASELINE_PATH, samples)
+    write_samples(path, samples)
 }
 
 /// Measure every gate scenario. Each drives a persistent, pre-warmed grid so
@@ -801,11 +867,11 @@ enum Delta {
 }
 
 impl Delta {
-    /// A sampled time: only a move of [`REGRESSION_RATIO`] either way counts.
-    fn of_time(current: u64, base: u64) -> Delta {
-        if current as f64 >= base.max(1) as f64 * REGRESSION_RATIO {
+    /// A number that gates at a ratio: only a move of that ratio either way counts.
+    fn of_ratio(current: u64, base: u64, ratio: f64) -> Delta {
+        if current as f64 >= base.max(1) as f64 * ratio {
             Delta::Regressed
-        } else if base as f64 / current.max(1) as f64 >= REGRESSION_RATIO {
+        } else if base as f64 / current.max(1) as f64 >= ratio {
             Delta::Improved
         } else {
             Delta::Flat
@@ -834,71 +900,135 @@ impl Delta {
     }
 }
 
-/// Print a current-vs-baseline table and return the names that regressed. Time is
-/// always compared; allocations only when `counted` says this run measured them, so
-/// an unmeasured run never reads as a spurious improvement to zero.
-fn print_table(
+/// One compared column of a scenario: how the number moved, and the text of its Δ cell.
+struct Change {
+    delta: Delta,
+    text: String,
+}
+
+impl Change {
+    /// A number that gates at a ratio: the signed percentage to the given decimals, then
+    /// the label when it moved by the ratio.
+    fn at_ratio(current: u64, base: u64, ratio: f64, decimals: usize) -> Change {
+        let delta = Delta::of_ratio(current, base, ratio);
+        let pct = ratio_pct(current, base);
+        let text = match delta {
+            Delta::Flat => format!("{pct:+.decimals$}%"),
+            Delta::Regressed | Delta::Improved => {
+                format!("{pct:+.decimals$}% {}", delta.label())
+            }
+        };
+        Change { delta, text }
+    }
+
+    /// An exact count: the signed difference, since a percentage of a zero baseline says
+    /// nothing, then the label. Blank when the count held.
+    fn of_count(current: u64, base: u64) -> Change {
+        let delta = Delta::of_count(current, base);
+        let diff = current.abs_diff(base);
+        let text = match delta {
+            Delta::Regressed => format!("+{diff} {}", delta.label()),
+            Delta::Improved => format!("-{diff} {}", delta.label()),
+            Delta::Flat => String::new(),
+        };
+        Change { delta, text }
+    }
+}
+
+/// The current-vs-baseline table, and what the comparison found. Time is always
+/// compared. Allocations are compared only when counted says this run measured them, and
+/// instructions only where the run counted them and their baseline holds the scenario,
+/// so an unmeasured number never reads as an improvement to zero.
+fn render_table(
     samples: &[Sample],
     baseline: &HashMap<String, Base>,
+    instructions: &HashMap<String, u64>,
     counted: bool,
-) -> Vec<&'static str> {
+) -> (String, Compared) {
     let mut sorted: Vec<&Sample> = samples.iter().collect();
     sorted.sort_by_key(|s| s.name);
     let allocs = format!("allocs/{COUNTED_OPS}");
-    println!(
-        "\n{:<16} {:>11} {:>11} {:>16}   {:>9} {:>8} {:>16}   {:>12}",
-        "metric", "ns/op", "base", "Δ", allocs, "base", "Δ", "instr/op"
+    let mut table = String::new();
+    let _ = writeln!(
+        table,
+        "\n{:<20} {:>9} {:>9} {:>17}   {:>9} {:>6} {:>14}   {:>10} {:>10} {:>17}",
+        "metric", "ns/op", "base", "Δ", allocs, "base", "Δ", "instr/op", "base", "Δ"
     );
-    let mut regressed = Vec::new();
+    let mut compared = Compared::default();
     for s in sorted {
         let base = baseline.get(s.name);
 
-        let ns_delta = base.map(|b| Delta::of_time(s.ns, b.ns));
-        let (base_ns_col, ns_flag) = match (base, ns_delta) {
-            (Some(b), Some(delta)) => (
-                b.ns.to_string(),
-                format!("{:+.1}% {}", ratio_pct(s.ns, b.ns), delta.label()),
-            ),
-            _ => ("(new)".to_string(), String::new()),
-        };
+        let time = base.map(|b| Change::at_ratio(s.ns, b.ns, TIME_RATIO, 1));
+        let ns_base = base.map_or("(new)".to_string(), |b| b.ns.to_string());
 
-        let alloc_delta = base
+        let alloc_change = base
             .filter(|_| counted)
-            .map(|b| Delta::of_count(s.allocs, b.allocs));
-        let (alloc_cur, alloc_base, alloc_col) = if !counted {
-            ("-".to_string(), "-".to_string(), String::new())
-        } else if let (Some(b), Some(delta)) = (base, alloc_delta) {
+            .map(|b| Change::of_count(s.allocs, b.allocs));
+        let (alloc_cur, alloc_base) = if counted {
             (
                 s.allocs.to_string(),
-                b.allocs.to_string(),
-                count_change(s.allocs, b.allocs, delta),
+                base.map_or(String::new(), |b| b.allocs.to_string()),
             )
         } else {
-            (s.allocs.to_string(), String::new(), String::new())
+            ("-".to_string(), "-".to_string())
         };
 
-        if ns_delta.is_some_and(Delta::regressed) || alloc_delta.is_some_and(Delta::regressed) {
-            regressed.push(s.name);
-        }
+        let instr_base = instructions.get(s.name).copied();
+        let instr_change = s
+            .instructions
+            .zip(instr_base)
+            .map(|(current, base)| Change::at_ratio(current, base, INSTRUCTION_RATIO, 2));
+        compared.on_instructions += usize::from(instr_change.is_some());
 
-        let instructions = s.instructions.map_or("-".to_string(), |n| n.to_string());
-        println!(
-            "{:<16} {:>11} {:>11} {:>16}   {:>9} {:>8} {:>16}   {:>12}",
-            s.name, s.ns, base_ns_col, ns_flag, alloc_cur, alloc_base, alloc_col, instructions
+        let changes = [time, alloc_change, instr_change];
+        if changes.iter().flatten().any(|c| c.delta.regressed()) {
+            compared.regressed.push(s.name);
+        }
+        let [time, alloc_change, instr_change] =
+            changes.map(|change| change.map_or(String::new(), |c| c.text));
+        let row = format!(
+            "{:<20} {:>9} {:>9} {:>17}   {:>9} {:>6} {:>14}   {:>10} {:>10} {:>17}",
+            s.name,
+            s.ns,
+            ns_base,
+            time,
+            alloc_cur,
+            alloc_base,
+            alloc_change,
+            s.instructions.map_or("-".to_string(), |n| n.to_string()),
+            match (instr_base, s.instructions) {
+                (Some(base), _) => base.to_string(),
+                (None, Some(_)) => "(new)".to_string(),
+                (None, None) => String::new(),
+            },
+            instr_change,
         );
+        let _ = writeln!(table, "{}", row.trim_end());
     }
-    regressed
+    (table, compared)
 }
 
-/// The Δ column for a count: the signed difference, since a percentage of a zero
-/// baseline says nothing, then the label. Blank when the count held.
-fn count_change(current: u64, base: u64, delta: Delta) -> String {
-    let diff = current.abs_diff(base);
-    match delta {
-        Delta::Regressed => format!("+{diff} {}", delta.label()),
-        Delta::Improved => format!("-{diff} {}", delta.label()),
-        Delta::Flat => String::new(),
+/// The instruction baseline for these samples, sorted by name for a stable diff. A
+/// scenario the run could not count has no line.
+fn render_instructions(samples: &[Sample]) -> String {
+    let mut counts: Vec<(&str, u64)> = samples
+        .iter()
+        .filter_map(|s| Some((s.name, s.instructions?)))
+        .collect();
+    counts.sort_unstable();
+    let mut text = String::from(
+        "# bnkterm perf instructions: name, user-space instructions per op (lower is better)\n",
+    );
+    for (name, count) in counts {
+        let _ = writeln!(text, "{name}\t{count}");
     }
+    text
+}
+
+fn write_instructions(path: &str, samples: &[Sample]) -> Result<()> {
+    ensure_parent(path)?;
+    std::fs::write(path, render_instructions(samples))
+        .map_err(|e| Error::msg(format!("write {path}: {e}")))
 }
 
 /// Write samples to `path`, sorted by name for a stable diff. The allocation
@@ -941,31 +1071,168 @@ fn parse_baseline(text: &str) -> Result<HashMap<String, Base>> {
 #[cfg(test)]
 mod tests {
     use crate::dev::perf::gate::*;
+    use crate::dev::perf::parse_counts;
 
     #[test]
-    fn allocations_gate_at_equality_and_time_at_a_ratio() {
+    fn allocations_gate_at_equality_and_instructions_and_time_at_their_ratios() {
         let baseline = parse_baseline(
             "first_alloc\t100\t0\none_more\t100\t71\none_fewer\t100\t71\n\
-             noisy\t100\t0\nslow\t100\t0\n",
+             moved_in_the_binary\t100\t0\nslow\t100\t0\ncount_jitter\t100\t0\n\
+             more_work\t100\t0\nno_count_saved\t100\t0\nnot_counted\t100\t0\n",
+        )
+        .unwrap();
+        let instructions = parse_counts(
+            "first_alloc\t1000\none_more\t1000\none_fewer\t1000\n\
+             moved_in_the_binary\t1000\nslow\t1000\ncount_jitter\t1000\n\
+             more_work\t1000\nnot_counted\t1000\n",
+            "instruction",
         )
         .unwrap();
         let samples = [
-            ("first_alloc", 100, 1),
-            ("one_more", 100, 72),
-            ("one_fewer", 100, 70),
-            ("noisy", 109, 0),
-            ("slow", 111, 0),
+            ("first_alloc", 100, 1, Some(1000)),
+            ("one_more", 100, 72, Some(1000)),
+            ("one_fewer", 100, 70, Some(1000)),
+            ("moved_in_the_binary", 124, 0, Some(1000)),
+            ("slow", 126, 0, Some(1000)),
+            ("count_jitter", 100, 0, Some(1029)),
+            ("more_work", 100, 0, Some(1031)),
+            ("no_count_saved", 100, 0, Some(5000)),
+            ("not_counted", 100, 0, None),
         ]
-        .map(|(name, ns, allocs)| Sample {
+        .map(|(name, ns, allocs, instructions)| Sample {
             name,
             ns,
             allocs,
-            instructions: None,
+            instructions,
         });
+        let (table, compared) = render_table(&samples, &baseline, &instructions, true);
         assert_eq!(
-            print_table(&samples, &baseline, true),
-            ["first_alloc", "one_more", "slow"]
+            compared.regressed,
+            ["first_alloc", "more_work", "one_more", "slow"]
         );
+        // A count on one side only is compared with nothing: it is neither counted as
+        // compared nor shown as a move.
+        assert_eq!(compared.on_instructions, 7);
+        let row = |name: &str| table.lines().find(|l| l.starts_with(name)).unwrap();
+        for uncompared in ["no_count_saved", "not_counted"] {
+            let moves = row(uncompared).matches('%').count();
+            assert_eq!(moves, 1, "only the time of {uncompared} moved");
+        }
+        let cells = |name: &str| {
+            row(name)
+                .split_whitespace()
+                .rev()
+                .take(2)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cells("no_count_saved"), ["(new)", "5000"]);
+        assert_eq!(cells("not_counted"), ["1000", "-"]);
+    }
+
+    #[test]
+    fn the_closing_line_names_instructions_only_when_some_were_compared() {
+        assert!(rules_held(3).starts_with("instructions within 3%, time within 25%"));
+        assert!(rules_held(0).starts_with("time within 25%"));
+    }
+
+    /// A directory for one test's baseline files, and the paths of the two in it.
+    fn baseline_dir(test: &str) -> (std::path::PathBuf, String, String) {
+        let dir = std::env::temp_dir().join(format!("bnkterm-gate-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |file: &str| dir.join(file).to_str().unwrap().to_string();
+        (dir.clone(), path("baseline.txt"), path("instructions.txt"))
+    }
+
+    fn sample(instructions: Option<u64>) -> [Sample; 1] {
+        [Sample {
+            name: "scenario",
+            ns: 100,
+            allocs: 0,
+            instructions,
+        }]
+    }
+
+    #[test]
+    fn a_run_that_cannot_count_leaves_the_instruction_baseline_as_it_is() {
+        let (dir, baseline, instructions) = baseline_dir("uncounted");
+        std::fs::write(&baseline, "scenario\t100\t0\n").unwrap();
+        std::fs::write(&instructions, "scenario\t1000\n").unwrap();
+
+        let compared = gate_samples(&sample(None), false, &baseline, &instructions).unwrap();
+        assert_eq!(compared.on_instructions, 0);
+        assert!(compared.regressed.is_empty());
+        // A save needs a build that counts allocations, and neither outcome touches the
+        // instruction file.
+        let saved = gate_samples(&sample(None), true, &baseline, &instructions);
+        assert_eq!(saved.is_ok(), alloc::ENABLED);
+        assert_eq!(
+            std::fs::read_to_string(&instructions).unwrap(),
+            "scenario\t1000\n"
+        );
+
+        // With no instruction file, such a run does not start one either.
+        std::fs::remove_file(&instructions).unwrap();
+        gate_samples(&sample(None), false, &baseline, &instructions).unwrap();
+        assert!(!std::path::Path::new(&instructions).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_counted_run_starts_the_instruction_baseline_and_later_runs_compare_with_it() {
+        let (dir, baseline, instructions) = baseline_dir("counted");
+        std::fs::write(&baseline, "scenario\t100\t0\n").unwrap();
+        let saved = || parse_counts(&std::fs::read_to_string(&instructions).unwrap(), "x").unwrap();
+
+        let first = gate_samples(&sample(Some(1000)), false, &baseline, &instructions).unwrap();
+        assert_eq!((first.on_instructions, first.regressed.len()), (0, 0));
+        assert_eq!(saved()["scenario"], 1000);
+
+        let more_work = gate_samples(&sample(Some(1031)), false, &baseline, &instructions).unwrap();
+        assert_eq!(more_work.on_instructions, 1);
+        assert_eq!(more_work.regressed, ["scenario"]);
+        assert_eq!(
+            saved()["scenario"],
+            1000,
+            "a comparison does not rewrite the file"
+        );
+
+        // A missing time baseline is written, and the counts are still compared, not
+        // replaced. Writing a time baseline needs a build that counts allocations.
+        if alloc::ENABLED {
+            std::fs::remove_file(&baseline).unwrap();
+            let again = gate_samples(&sample(Some(1031)), false, &baseline, &instructions).unwrap();
+            assert_eq!(again.regressed, ["scenario"]);
+            assert_eq!(saved()["scenario"], 1000);
+            assert!(std::path::Path::new(&baseline).exists());
+
+            gate_samples(&sample(Some(1031)), true, &baseline, &instructions).unwrap();
+            assert_eq!(
+                saved()["scenario"],
+                1031,
+                "a counted save accepts the new count"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_instruction_counts_read_back_without_the_scenarios_that_were_not_counted() {
+        let samples =
+            [("counted", Some(7281056)), ("not_counted", None)].map(|(name, instructions)| {
+                Sample {
+                    name,
+                    ns: 4200,
+                    allocs: 0,
+                    instructions,
+                }
+            });
+        let saved = parse_counts(&render_instructions(&samples), "instruction").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved["counted"], 7281056);
+        // A line that is not a name and one number is an error, never an empty baseline.
+        for bad in ["counted\tmany", "counted", "counted\t1\t2"] {
+            assert!(parse_counts(bad, "instruction").is_err(), "{bad:?} parsed");
+        }
     }
 
     #[test]

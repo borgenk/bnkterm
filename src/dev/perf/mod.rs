@@ -2,22 +2,31 @@
 //! and over the render pipeline behind it. No Wayland, no GPU, no PTY, so it runs
 //! anywhere.
 //!
-//! `--perf` is the regression gate: a handful of hot-path microbenchmarks (parse
-//! ASCII, UTF-8 and escape-heavy chunks; grid scroll and print; a tab-bar frame; a
-//! hyperlink lookup) timed against `stats/baseline.txt`. It writes `data/latest.txt` and exits nonzero
-//! when a scenario is slower than the baseline by `REGRESSION_RATIO`. `--save`
-//! accepts the current numbers as the new baseline. Built with `perf-alloc` it also
-//! counts the allocations a fixed run of `COUNTED_OPS` operations makes and fails on
-//! any increase: a count is exact and repeats run to run, so a ratio would only let a
-//! scenario's first allocation through. `--save` needs `perf-alloc`, because a baseline
-//! without counts would leave them ungated.
+//! --perf is the regression gate: a handful of hot-path microbenchmarks (parse ASCII,
+//! UTF-8 and escape-heavy chunks, grid scroll and print, a tab-bar frame, a hyperlink
+//! lookup) compared against saved baselines. It writes data/latest.txt and exits nonzero
+//! when a scenario regressed, and --save accepts the current numbers as the new
+//! baselines. Each scenario is compared on three numbers.
 //!
-//! The same run gates the grid's footprint against `stats/footprint.txt`, in its own
-//! table because it is a different kind of number. A time is sampled and noisy, so it
-//! gates at a ratio; a footprint is [`Screen::storage_bytes`] summed from container
-//! capacities, so it is exact, identical on every machine, and gates at equality.
-//! An allocation count cannot see that axis at all — a grid that holds twice the
-//! memory while allocating as often reads as unchanged.
+//! Instructions per op gate at a tight ratio against stats/instructions.txt. The count
+//! is exact for one binary on most scenarios and does not move with where the code
+//! landed in that binary. It is taken where the kernel lets a process read its own
+//! performance counters, and a run that counts and finds no file writes one.
+//!
+//! Allocations over a fixed run of ops gate at equality against stats/baseline.txt. A
+//! count is exact and repeats run to run, so a ratio would only let a scenario's first
+//! allocation through. It needs a perf-alloc build, and so does --save, because a
+//! baseline without counts would leave them ungated.
+//!
+//! Time per op gates at a wide ratio against the same file. Time moves with code
+//! placement and with the clock speed of the core, and it sees what the instruction
+//! count cannot: cache misses, mispredicted branches and time spent in the kernel.
+//!
+//! The same run gates the grid's footprint against stats/footprint.txt, in its own table
+//! because it is a different kind of number: Screen::storage_bytes summed from container
+//! capacities, so it is exact, identical on every machine, and gates at equality. An
+//! allocation count cannot see that axis: a grid that holds twice the memory while
+//! allocating as often reads as unchanged.
 //!
 //! `--perf-lab` measures whole-pipeline throughput over the generated streams in
 //! [`crate::dev::stream`], fed at the live path's 64 KiB parser boundary, reporting
@@ -183,6 +192,21 @@ fn malformed_row(what: &str, line: &str, numbers: usize) -> Error {
     Error::msg(format!(
         "malformed {what} line {line:?}: want a name and {numbers} numbers"
     ))
+}
+
+/// Parse a file of one number per name into name -> number.
+fn parse_counts(text: &str, what: &str) -> Result<HashMap<String, u64>> {
+    Ok(parse_rows::<1>(text, what)?
+        .into_iter()
+        .map(|(name, [count])| (name, count))
+        .collect())
+}
+
+/// The file of one number per name at this path, or None if it does not exist.
+fn read_counts(path: &str, what: &str) -> Result<Option<HashMap<String, u64>>> {
+    read_if_present(path)?
+        .map(|text| parse_counts(&text, what))
+        .transpose()
 }
 
 fn ensure_parent(path: &str) -> Result<()> {

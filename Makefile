@@ -131,9 +131,9 @@ fix:
 screenshot:
 	cargo test -- --ignored --nocapture write_screenshot
 
-# The regression gate: speed against stats/baseline.txt, the grid's memory against
-# stats/footprint.txt. No GPU, no PTY, no network. Allocations are counted, which is
-# what perf-alloc is for.
+# The regression gate: time and allocations against stats/baseline.txt, instructions per
+# op against stats/instructions.txt, the grid's memory against stats/footprint.txt. No
+# GPU, no PTY, no network. Allocations are counted, which is what perf-alloc is for.
 perf:
 	cargo run --release --features perf-alloc --bin bnkterm-dev -- --perf
 
