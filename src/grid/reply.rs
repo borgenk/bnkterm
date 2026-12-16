@@ -242,38 +242,14 @@ impl Screen {
     pub(super) fn decrqss(&mut self, setting: &[u8]) {
         match setting {
             b"m" => {
-                // SGR. We report the *pen*, which is what a program restoring a rendition
-                // needs; the attribute bits are spelled out in the order xterm uses.
-                let pen = self.pen;
-                let attrs = pen.attrs;
+                // SGR. The pen is reported, which is what a program restoring a
+                // rendition needs.
+                let style = self.pen.style();
                 let Some(out) = self.reply() else {
                     return;
                 };
-                out.extend_from_slice(b"\x1bP1$r0");
-                for (bit, code) in [
-                    (Attrs::BOLD, b"1".as_slice()),
-                    (Attrs::DIM, b"2"),
-                    (Attrs::ITALIC, b"3"),
-                    // The underline carries its shape with it. Reporting a bare `4` for a
-                    // curly one answers a program's "what is this set to?" with a
-                    // different setting: it saves the reply, changes the style, replays
-                    // it, and its squiggle has quietly become a straight line. The whole
-                    // point of DECRQSS is that the answer reproduces the state.
-                    (
-                        Attrs::UNDERLINE,
-                        Self::underline_sgr(attrs.underline_style()),
-                    ),
-                    (Attrs::REVERSE, b"7"),
-                    (Attrs::HIDDEN, b"8"),
-                    (Attrs::STRIKE, b"9"),
-                ] {
-                    if attrs.contains(bit) {
-                        out.push(b';');
-                        out.extend_from_slice(code);
-                    }
-                }
-                push_sgr_color(out, pen.fg, 30);
-                push_sgr_color(out, pen.bg, 40);
+                out.extend_from_slice(b"\x1bP1$r");
+                push_sgr_params(out, style);
                 out.extend_from_slice(b"m\x1b\\");
             }
             b"r" => {
@@ -457,9 +433,35 @@ pub(super) fn push_osc_end(out: &mut Vec<u8>, bel: bool) {
     out.extend_from_slice(if bel { b"\x07" } else { b"\x1b\\" });
 }
 
-/// One colour of the pen, as the SGR parameters that would set it, appended to a DECRQSS
-/// reply. `base` is 30 for the foreground and 40 for the background. Nothing is appended
-/// for a default colour: `SGR 0` already said it.
+/// The SGR parameters that reproduce a rendition from any state: a reset, then the
+/// attributes in the order of their SGR numbers, then the colors. The underline carries
+/// its shape, because a bare 4 for a curly underline would restore a straight one.
+pub(super) fn push_sgr_params(out: &mut Vec<u8>, style: Style) {
+    out.push(b'0');
+    for (bit, code) in [
+        (Attrs::BOLD, b"1".as_slice()),
+        (Attrs::DIM, b"2"),
+        (Attrs::ITALIC, b"3"),
+        (
+            Attrs::UNDERLINE,
+            Screen::underline_sgr(style.attrs.underline_style()),
+        ),
+        (Attrs::REVERSE, b"7"),
+        (Attrs::HIDDEN, b"8"),
+        (Attrs::STRIKE, b"9"),
+    ] {
+        if style.attrs.contains(bit) {
+            out.push(b';');
+            out.extend_from_slice(code);
+        }
+    }
+    push_sgr_color(out, style.fg, 30);
+    push_sgr_color(out, style.bg, 40);
+}
+
+/// One color of a rendition, as the SGR parameters that set it, each led by a
+/// semicolon. The base is 30 for the foreground and 40 for the background. Nothing is
+/// appended for a default color, which the reset before it already set.
 fn push_sgr_color(out: &mut Vec<u8>, color: Color, base: u8) {
     match color {
         Color::Default => {}

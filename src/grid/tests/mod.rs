@@ -9,6 +9,7 @@ mod modes;
 mod osc;
 mod print;
 mod reflow;
+mod replay;
 mod reply;
 mod selection;
 mod view;

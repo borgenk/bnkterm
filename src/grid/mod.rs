@@ -46,6 +46,7 @@ mod edit;
 mod osc;
 mod perform;
 mod print;
+mod replay;
 mod reply;
 mod view;
 
