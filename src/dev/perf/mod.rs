@@ -76,7 +76,7 @@ use crate::color::Theme;
 use crate::dev::stream;
 use crate::error::{Error, Result};
 use crate::grid::Screen;
-use crate::platform::geom::Scale;
+use crate::platform::geom::{Rect, Scale};
 use crate::platform::scroll::Scrollbar;
 use crate::term_render::{CellMetrics, CursorRender, FrameInputs};
 use std::collections::HashMap;
@@ -122,6 +122,12 @@ fn plain_frame<'a>(
         metrics,
         surface,
         origin: (0, 0),
+        pane: Rect {
+            x: 0,
+            y: 0,
+            w: surface.0,
+            h: surface.1,
+        },
         cursor: CursorRender::default(),
         selection: None,
         hover: None,

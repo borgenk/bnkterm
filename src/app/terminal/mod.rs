@@ -548,7 +548,7 @@ fn demo_screen(cols: usize, rows: usize) -> Screen {
 #[cfg(test)]
 mod tests {
     use crate::app::terminal::*;
-    use crate::platform::geom::Scale;
+    use crate::platform::geom::{Rect, Scale};
     use crate::term_render::{self, CellMetrics, CursorRender};
     use crate::testutil::METRICS;
     use std::path::Path;
@@ -563,6 +563,12 @@ mod tests {
             metrics: METRICS,
             pad: 0,
             origin_y: 0,
+            pane: Rect {
+                x: 0,
+                y: 0,
+                w: width as i32,
+                h: height as i32,
+            },
             scale: Scale::ONE,
         }
     }
@@ -746,6 +752,12 @@ mod tests {
             metrics,
             surface: (80 * 8, 24 * 16),
             origin: (0, 0),
+            pane: Rect {
+                x: 0,
+                y: 0,
+                w: 80 * 8,
+                h: 24 * 16,
+            },
             cursor: CursorRender::default(),
             selection: None,
             hover: None,

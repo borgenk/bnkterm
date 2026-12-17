@@ -326,6 +326,9 @@ pub struct FrameInputs<'a> {
     pub metrics: CellMetrics,
     pub surface: (i32, i32),
     pub origin: (i32, i32),
+    /// The part of the surface the grid's pane covers, the tab strip and its gap left
+    /// out. The scrollbar runs down its right edge.
+    pub pane: Rect,
     pub cursor: CursorRender,
     pub selection: Option<Selection>,
     /// The hyperlink under the pointer, which paints underlined. The app finds it
@@ -348,7 +351,7 @@ pub struct FrameInputs<'a> {
     pub scrollbar: &'a Scrollbar,
 }
 
-/// The three rectangles the overlay scrollbar owns down the right edge of the grid: the
+/// The three rectangles the overlay scrollbar owns down the right edge of the pane: the
 /// lane its thumb travels, the band a press grabs it in, and the zone whose pointer
 /// wakes it into a full slider. Shared by the painter and the window's pointer
 /// hit-testing, so the bar is grabbable exactly where it is drawn.
@@ -361,9 +364,9 @@ pub struct FrameInputs<'a> {
 ///     │  ....................  │  ███   │  │  ← thumb, right-aligned in the track
 /// ```
 pub struct ScrollLane {
-    /// The thumb's lane: the full height of the grid, inset from the window's right edge.
+    /// The thumb's lane: the pane's height, inset from its right edge, top and bottom.
     pub track: Rect,
-    /// Where a press takes the bar: the lane plus the inset out to the window's edge, so
+    /// Where a press takes the bar: the lane plus the insets out to the pane's edges, so
     /// a click at the very edge of a maximized window still lands on it.
     pub grab: Rect,
     /// Where the pointer expands the bar: the lane plus a margin of slack to its left.
@@ -405,7 +408,7 @@ pub fn build_display_list_into(
         painter.foreground_row(row, cols);
     }
     painter.cursor(inputs.cursor, cols, rows);
-    painter.push_scrollbar(inputs.surface, rows);
+    painter.push_scrollbar(inputs.pane);
     if let Some(text) = inputs.preview {
         painter.push_link_preview(text, cols, rows);
     }
@@ -872,18 +875,25 @@ mod tests {
     /// sight, so it adds nothing to the list they assert over.
     pub(super) static HIDDEN_BAR: Scrollbar = Scrollbar::hidden();
 
-    /// The frame inputs for `s`: default theme, a surface exactly the grid's size, no
-    /// origin inset, no selection, no hovered link, the cursor hidden and the scrollbar
-    /// out of sight (so a test about content is not perturbed by either). A case varies
-    /// one field with struct update syntax: `FrameInputs { selection, ..inputs(&s, &t) }`.
+    /// The frame inputs for `s`: default theme, a surface and pane exactly the grid's
+    /// size, no origin inset, no selection, no hovered link, the cursor hidden and the
+    /// scrollbar out of sight (so a test about content is not perturbed by either). A case
+    /// varies one field with struct update syntax: `FrameInputs { selection, ..inputs(&s, &t) }`.
     pub(super) fn inputs<'a>(s: &'a Screen, theme: &'a Theme) -> FrameInputs<'a> {
+        let surface = (s.dimensions().0 as i32 * M.w, s.dimensions().1 as i32 * M.h);
         FrameInputs {
             screen: s,
             bell: false,
             theme,
             metrics: M,
-            surface: (s.dimensions().0 as i32 * M.w, s.dimensions().1 as i32 * M.h),
+            surface,
             origin: (0, 0),
+            pane: Rect {
+                x: 0,
+                y: 0,
+                w: surface.0,
+                h: surface.1,
+            },
             cursor: CursorRender {
                 visible: false,
                 ..CursorRender::default()

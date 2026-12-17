@@ -10,7 +10,7 @@
 //! directly.
 
 use crate::config::{TabBarConfig, TabBarPosition};
-use crate::platform::geom::Scale;
+use crate::platform::geom::{Rect, Scale};
 use crate::term_render::CellMetrics;
 
 /// Blank margin, in logical pixels, between the window edge and the grid on every side
@@ -33,6 +33,10 @@ pub(super) struct TerminalGeometry {
     /// Device-pixel y of the grid's first row: `pad` with one tab, `pad + metrics.h`
     /// while the tab bar is visible.
     pub(super) origin_y: i32,
+    /// The part of the surface the grid's pane covers: all of it less the tab strip and
+    /// the gap beside it. The scrollbar runs down its right edge, so it spans the padding
+    /// and the leftover height under the last row as well as the rows.
+    pub(super) pane: Rect,
     /// The display scale, so the chrome a core owns (the scrollbar) is sized in the
     /// same device pixels as the grid.
     pub(super) scale: Scale,
@@ -75,11 +79,30 @@ pub(super) fn window(
     let (cols, rows) = metrics.columns_rows(usable_w, usable_h);
     // The strip steals its height (and the gap) from the side it sits on: a top bar
     // tucks under the padding and pushes the grid down past the gap; a bottom bar sits
-    // flush above the bottom padding, the gap reserved above it.
-    let (origin_y, bar_y) = match bar.map(|cfg| cfg.position).filter(|_| bar_h > 0) {
-        None => (pad, pad),
-        Some(TabBarPosition::Top) => (pad + bar_h + gap, pad),
-        Some(TabBarPosition::Bottom) => (pad, h - pad - bar_h),
+    // flush above the bottom padding, the gap reserved above it. The pane is what the
+    // strip and its gap leave of the window.
+    let (origin_y, bar_y, pane) = match bar.map(|cfg| cfg.position).filter(|_| bar_h > 0) {
+        None => (pad, pad, Rect { x: 0, y: 0, w, h }),
+        Some(TabBarPosition::Top) => {
+            let top = pad + bar_h + gap;
+            let pane = Rect {
+                x: 0,
+                y: top,
+                w,
+                h: h - top,
+            };
+            (top, pad, pane)
+        }
+        Some(TabBarPosition::Bottom) => {
+            let bar_y = h - pad - bar_h;
+            let pane = Rect {
+                x: 0,
+                y: 0,
+                w,
+                h: bar_y - gap,
+            };
+            (pad, bar_y, pane)
+        }
     };
     WindowLayout {
         terminal: TerminalGeometry {
@@ -90,6 +113,7 @@ pub(super) fn window(
             metrics,
             pad,
             origin_y,
+            pane,
             scale,
         },
         label_metrics,
@@ -160,6 +184,16 @@ mod tests {
         assert_eq!(layout.terminal.origin_y, WINDOW_PADDING);
         // 790 x 590 usable, on an 8x16 cell.
         assert_eq!((layout.terminal.cols, layout.terminal.rows), (98, 36));
+        // The rows end at 5 + 36 * 16 = 581; the pane goes on to the window's edge.
+        assert_eq!(
+            layout.terminal.pane,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600
+            }
+        );
     }
 
     #[test]
@@ -170,6 +204,17 @@ mod tests {
         assert_eq!(layout.terminal.origin_y, WINDOW_PADDING + 20 + 6);
         // The strip and its gap come out of the rows, not out of the padding.
         assert_eq!(layout.terminal.rows, (600 - 10 - 26) / 16);
+        // The pane starts under the gap, so the scrollbar never runs behind the strip.
+        let top = WINDOW_PADDING + 20 + 6;
+        assert_eq!(
+            layout.terminal.pane,
+            Rect {
+                x: 0,
+                y: top,
+                w: 800,
+                h: 600 - top
+            }
+        );
     }
 
     #[test]
@@ -180,6 +225,16 @@ mod tests {
         // The grid still starts under the top padding; only the rows shrink.
         assert_eq!(layout.terminal.origin_y, WINDOW_PADDING);
         assert_eq!(layout.terminal.rows, (600 - 10 - 26) / 16);
+        // The pane ends at the gap above the strip.
+        assert_eq!(
+            layout.terminal.pane,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: layout.bar_y - 6
+            }
+        );
     }
 
     #[test]
@@ -209,6 +264,11 @@ mod tests {
                     "{height_px} at {position:?}: strip {}..{}",
                     layout.bar_y,
                     layout.bar_y + layout.bar_h
+                );
+                let pane = layout.terminal.pane;
+                assert!(
+                    pane.y >= 0 && pane.h >= 0 && pane.y + pane.h <= 600,
+                    "{height_px} at {position:?}: pane {pane:?}"
                 );
             }
         }

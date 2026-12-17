@@ -231,6 +231,7 @@ impl TerminalCore {
                 metrics: self.geom.metrics,
                 surface: (self.geom.width as i32, self.geom.height as i32),
                 origin: (self.geom.pad, self.geom.origin_y),
+                pane: self.geom.pane,
                 cursor,
                 selection: self.selection,
                 hover: self.hover,
@@ -241,17 +242,11 @@ impl TerminalCore {
         );
     }
 
-    /// The column the scrollbar hangs off: the grid's rows, out to the window's right
-    /// edge. The painter derives the same rectangle from the same geometry, so the bar is
-    /// grabbable exactly where it is drawn.
+    /// The column the scrollbar hangs off, down the pane's right edge. The painter
+    /// derives the same rectangle from the same pane, so the bar is grabbable exactly
+    /// where it is drawn.
     fn scroll_lane(&self) -> ScrollLane {
-        ScrollLane::new(
-            (self.geom.width as i32, self.geom.height as i32),
-            (self.geom.pad, self.geom.origin_y),
-            self.geom.metrics,
-            self.screen.dimensions().1,
-            self.geom.scale,
-        )
+        ScrollLane::new(self.geom.pane, self.geom.scale)
     }
 
     /// Whether this tab has history to scroll at all, which is the only case the bar is
@@ -828,7 +823,12 @@ mod tests {
     /// padding, unity scale, so the lane lands at a hand-checkable place (see
     /// [`lane_x`]).
     fn scrollable_core(lines: usize) -> TerminalCore {
-        let mut core = core_80x24(false);
+        scrollable_core_in(geom(80, 24, 80 * 8, 24 * 16), lines)
+    }
+
+    /// [`scrollable_core`] laid out in `geom`.
+    fn scrollable_core_in(geom: TerminalGeometry, lines: usize) -> TerminalCore {
+        let mut core = TerminalCore::new(false, geom);
         for i in 0..lines {
             feed(&mut core.screen, format!("line {i}\r\n").as_bytes());
         }
@@ -842,8 +842,8 @@ mod tests {
         630.0
     }
 
-    /// The full height of that core's track, which is the grid's: 24 rows of 16px.
-    const TRACK_H: f32 = 24.0 * 16.0;
+    /// The height of that core's pane, which is its whole surface: 24 rows of 16px.
+    const PANE_H: f32 = 24.0 * 16.0;
 
     #[test]
     fn a_screen_with_history_behind_it_is_scrollable() {
@@ -865,9 +865,20 @@ mod tests {
             "a press out in the text is the grid's, not the bar's"
         );
         assert!(
-            !core.on_scrollbar(lane_x(), TRACK_H + 20.0),
-            "and below the grid there is no lane at all"
+            !core.on_scrollbar(lane_x(), PANE_H + 20.0),
+            "and below the pane there is no lane at all"
         );
+    }
+
+    #[test]
+    fn the_lane_runs_past_the_last_row_to_the_bottom_of_the_pane() {
+        // 13px of leftover height under the last row. The thumb at the live bottom sits
+        // in it, a press there takes the bar, and so does one on the window's very edge.
+        let core = scrollable_core_in(geom(80, 24, 640, 384 + 13), 100);
+        let thumb = core.scroll_lane().thumb(&core.screen).expect("scrollable");
+        assert_eq!(thumb.y + thumb.h, 384 + 13 - 3, "3px above the bottom edge");
+        assert!(core.on_scrollbar(lane_x(), 390.0), "under the last row");
+        assert!(core.on_scrollbar(lane_x(), 396.0), "on the bottom edge");
     }
 
     #[test]
@@ -890,7 +901,7 @@ mod tests {
 
         // Press on the thumb (which rests against the bottom of the track, since the view
         // is at the live bottom) and drag it to the very top.
-        assert!(core.press_scrollbar(lane_x(), TRACK_H - 4.0));
+        assert!(core.press_scrollbar(lane_x(), PANE_H - 6.0));
         core.drag_scrollbar(0.0);
         assert_eq!(
             core.screen.view_offset(),
@@ -899,7 +910,7 @@ mod tests {
         );
 
         // And back down again: the view returns to the live output.
-        core.drag_scrollbar(TRACK_H);
+        core.drag_scrollbar(PANE_H);
         assert_eq!(core.screen.view_offset(), 0);
         core.release_scrollbar();
     }

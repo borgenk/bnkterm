@@ -6,7 +6,7 @@ use crate::grid::Screen;
 use crate::platform::geom::{Rect, Scale};
 use crate::platform::scroll;
 use crate::render::display::DrawCmd;
-use crate::term_render::{CellMetrics, Painter, ScrollLane};
+use crate::term_render::{Painter, ScrollLane};
 
 /// The overlay scrollbar down the grid's right edge, in *logical* pixels (they pass
 /// through [`Scale::px`], so they come out the same physical size at any DPI).
@@ -25,7 +25,7 @@ use crate::term_render::{CellMetrics, Painter, ScrollLane};
 const SCROLL_THIN: i32 = 4;
 const SCROLL_WIDE: i32 = 10;
 const SCROLL_NEAR: i32 = 24;
-/// Gap between the lane and the window's right edge.
+/// Gap between the lane and the pane's right, top and bottom edges.
 const SCROLL_INSET: i32 = 3;
 /// Shortest the thumb gets, so even a 100k-line scrollback leaves something to grab.
 const SCROLL_MIN_THUMB: i32 = 30;
@@ -39,32 +39,30 @@ const SCROLL_THUMB_HOVER_COVER: f32 = 0.36;
 const SCROLL_TROUGH_COVER: f32 = 0.05;
 
 impl ScrollLane {
-    /// The bar's geometry for a window of `surface` device pixels whose grid starts at
-    /// `origin` and runs `rows` deep. The painter and the pointer both build it from the
-    /// same inputs, so the bar is grabbable exactly where it is drawn.
-    pub fn new(
-        surface: (i32, i32),
-        origin: (i32, i32),
-        metrics: CellMetrics,
-        rows: usize,
-        scale: Scale,
-    ) -> ScrollLane {
-        // The column the grid occupies: everything right of the origin, as deep as the
-        // rows go.
-        let (top, height) = (origin.1, rows as i32 * metrics.h);
-        let right = surface.0;
+    /// The bar's geometry down the right edge of `pane`, in device pixels. The painter
+    /// and the pointer both build it from the same pane, so the bar is grabbable exactly
+    /// where it is drawn.
+    ///
+    /// The lane spans the pane, including the padding and the leftover height under the
+    /// last row, so a thumb at the live bottom ends one inset above the pane's bottom edge,
+    /// the same distance it keeps from the right edge. The grab band and the zone take
+    /// the insets back, so a press at the very edge of a maximized window lands on the
+    /// bar.
+    pub fn new(pane: Rect, scale: Scale) -> ScrollLane {
+        let inset = scale.px(SCROLL_INSET);
+        let right = pane.x + pane.w;
         let wide = scale.px(SCROLL_WIDE);
         let track = Rect {
-            x: right - scale.px(SCROLL_INSET) - wide,
-            y: top,
+            x: right - inset - wide,
+            y: pane.y + inset,
             w: wide,
-            h: height,
+            h: (pane.h - 2 * inset).max(0),
         };
         let from = |x: i32| Rect {
             x,
-            y: top,
+            y: pane.y,
             w: (right - x).max(0),
-            h: height,
+            h: pane.h.max(0),
         };
         ScrollLane {
             track,
@@ -93,12 +91,12 @@ impl Painter<'_> {
     /// pointer has grown the bar into a slider) and the thumb, both tinted onto the theme
     /// background by how lit the bar is. A bar out of sight, or a screen with no history
     /// behind it (which includes every alt screen), draws nothing.
-    pub(super) fn push_scrollbar(&mut self, surface: (i32, i32), rows: usize) {
+    pub(super) fn push_scrollbar(&mut self, pane: Rect) {
         let lit = self.scrollbar.lit();
         if lit <= 0.0 {
             return;
         }
-        let lane = ScrollLane::new(surface, self.origin, self.metrics, rows, self.scale);
+        let lane = ScrollLane::new(pane, self.scale);
         let track = lane.track;
         let Some(full) = lane.thumb(self.screen) else {
             return;
@@ -170,6 +168,11 @@ mod tests {
         })
     }
 
+    /// The lane of the frame [`list_with_bar`] paints for `s`.
+    fn lane_of(s: &Screen) -> ScrollLane {
+        ScrollLane::new(inputs(s, &Theme::default()).pane, Scale::ONE)
+    }
+
     /// The scrollbar's thumb: the only rounded rectangle this painter ever draws.
     fn thumb_of(list: &[DrawCmd]) -> Option<Rect> {
         list.iter().find_map(|c| match c {
@@ -207,13 +210,7 @@ mod tests {
         let thumb = thumb_of(&list).expect("a lit, scrollable screen draws a thumb");
         // It is drawn where a press would grab it, which is the whole contract between
         // the painter and the window's hit-test.
-        let lane = ScrollLane::new(
-            (s.dimensions().0 as i32 * M.w, s.dimensions().1 as i32 * M.h),
-            (0, 0),
-            M,
-            s.dimensions().1,
-            Scale::ONE,
-        );
+        let lane = lane_of(&s);
         assert!(
             thumb.x >= lane.grab.x && thumb.x + thumb.w <= lane.grab.x + lane.grab.w,
             "thumb {thumb:?} sits inside the grab band {:?}",
@@ -252,14 +249,7 @@ mod tests {
     fn the_thumb_travels_the_track_from_the_oldest_line_to_the_live_bottom() {
         let mut s = scrollable_screen();
         let bar = lit_bar();
-        let track = ScrollLane::new(
-            (s.dimensions().0 as i32 * M.w, s.dimensions().1 as i32 * M.h),
-            (0, 0),
-            M,
-            s.dimensions().1,
-            Scale::ONE,
-        )
-        .track;
+        let track = lane_of(&s).track;
 
         // Pinned to the live bottom (view_offset 0): the thumb's bottom meets the track's.
         let bottom = thumb_of(&list_with_bar(&s, &bar)).expect("scrollable");
@@ -269,5 +259,32 @@ mod tests {
         s.scroll_view_to_top();
         let top = thumb_of(&list_with_bar(&s, &bar)).expect("scrollable");
         assert_eq!(top.y, track.y);
+    }
+
+    #[test]
+    fn the_thumb_at_the_live_bottom_runs_past_the_last_row_to_the_window_edge() {
+        // Two 20px rows under 5px of padding in a window 63px tall: the rows end at 45,
+        // with the bottom padding and 13px of leftover height under them.
+        let s = scrollable_screen();
+        let surface = (6 * M.w + 10, 63);
+        let list = build_display_list(&FrameInputs {
+            surface,
+            origin: (5, 5),
+            pane: Rect {
+                x: 0,
+                y: 0,
+                w: surface.0,
+                h: surface.1,
+            },
+            scrollbar: &lit_bar(),
+            ..inputs(&s, &Theme::default())
+        });
+        let thumb = thumb_of(&list).expect("scrollable");
+        assert_eq!(
+            thumb.y + thumb.h,
+            surface.1 - SCROLL_INSET,
+            "the thumb keeps the same inset from the bottom edge as from the right"
+        );
+        assert_eq!(thumb.x + thumb.w, surface.0 - SCROLL_INSET);
     }
 }

@@ -887,7 +887,7 @@ mod tests {
     use crate::app::message::{PointerEvent, Side};
     use crate::app::tabs::*;
     use crate::input::{Key, KeyEvent, Mods};
-    use crate::platform::geom::Scale;
+    use crate::platform::geom::{Rect, Scale};
     use crate::platform::verdict::{Refusal, Verdict};
     use crate::program_status::State;
     use crate::pty::{Launch, PollSet, Target};
@@ -904,6 +904,12 @@ mod tests {
             metrics: METRICS,
             pad: 0,
             origin_y: 0,
+            pane: Rect {
+                x: 0,
+                y: 0,
+                w: cols as i32 * METRICS.w,
+                h: rows as i32 * METRICS.h,
+            },
             scale: Scale::ONE,
         }
     }
@@ -916,6 +922,12 @@ mod tests {
                 width,
                 height,
                 origin_y: METRICS.h,
+                pane: Rect {
+                    x: 0,
+                    y: METRICS.h,
+                    w: width as i32,
+                    h: height as i32 - METRICS.h,
+                },
                 ..geom(cols, rows)
             },
             label_metrics: METRICS,

@@ -58,7 +58,7 @@ use crate::error::{Error, Result};
 use crate::keymode::KeyMode;
 use crate::platform::conn::{Connection, Fill};
 use crate::platform::freetype::{FontConfig, FontSelection, Fonts};
-use crate::platform::geom::Scale;
+use crate::platform::geom::{Rect, Scale};
 use crate::platform::host::Hostname;
 use crate::platform::protocol::{
     self, wl_compositor, wl_display, wl_surface, wp_fractional_scale_manager_v1, wp_viewporter,
@@ -559,6 +559,12 @@ impl State {
             metrics,
             pad: WINDOW_PADDING,
             origin_y: WINDOW_PADDING,
+            pane: Rect {
+                x: 0,
+                y: 0,
+                w: width as i32,
+                h: height as i32,
+            },
             scale: Scale::ONE,
         };
         let mut core = TerminalCore::new(demo, geom);
