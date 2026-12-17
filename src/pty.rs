@@ -26,8 +26,10 @@
 //! inherits nothing from this process, so it gets them as `flatpak-spawn` arguments
 //! instead (see [`crate::flatpak`]).
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use core::ffi::{c_char, c_int, c_short, c_ulong};
@@ -174,7 +176,17 @@ impl Pty {
     /// written into the process, which is multi-threaded by now.
     pub fn spawn(cols: usize, rows: usize, launch: &Launch) -> Result<Pty> {
         let argv: Vec<&str> = launch.argv.iter().map(String::as_str).collect();
-        Self::spawn_on(cols, rows, &argv, launch.target, &launch.env)
+        Self::spawn_on(cols, rows, &argv, launch.target, &launch.env, None)
+    }
+
+    /// Spawn as spawn does, with a local shell started in dir and PWD naming it.
+    /// When dir cannot be entered (it went away since the caller looked), the shell starts
+    /// in this process's directory. A shell on the Flatpak host starts where flatpak-spawn
+    /// puts it: Pty::cwd never knows its directory, so there is none to give.
+    pub fn spawn_in(cols: usize, rows: usize, launch: &Launch, dir: &Path) -> Result<Pty> {
+        let argv: Vec<&str> = launch.argv.iter().map(String::as_str).collect();
+        let dir = (launch.target == Target::Local).then_some(dir);
+        Self::spawn_on(cols, rows, &argv, launch.target, &launch.env, dir)
     }
 
     /// The general form of [`spawn`](Self::spawn): fork `argv` (with `argv[0]` the
@@ -183,18 +195,19 @@ impl Pty {
     /// both share this one fork/exec dance so the `unsafe` never leaves this module.
     /// Errors on an empty `argv` or an argument carrying an interior NUL.
     pub fn spawn_command(cols: usize, rows: usize, argv: &[&str]) -> Result<Pty> {
-        Self::spawn_on(cols, rows, argv, Target::Local, &[])
+        Self::spawn_on(cols, rows, argv, Target::Local, &[], None)
     }
 
-    /// Open the PTY and start `argv` on it with `env` over this process's environment,
-    /// claiming the slave as the child's controlling terminal unless `target` leaves that
-    /// to the host side of `flatpak-spawn`.
+    /// Open the PTY and start argv on it with env over this process's environment, in
+    /// dir when one is given, claiming the slave as the child's controlling terminal
+    /// unless target leaves that to the host side of flatpak-spawn.
     fn spawn_on(
         cols: usize,
         rows: usize,
         argv: &[&str],
         target: Target,
         env: &[EnvVar],
+        dir: Option<&Path>,
     ) -> Result<Pty> {
         if argv.is_empty() {
             return Err(Error::msg("spawn_command needs a program to run"));
@@ -247,19 +260,39 @@ impl Pty {
             .collect::<Result<_>>()?;
         let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(core::ptr::null());
-        let environment = child_environment(env)?;
+        // PWD is what a shell shows for its directory when it agrees with the real one, so
+        // one inherited from this process must not name a directory the shell is not in. A
+        // path that is not UTF-8 cannot be put in it, and the shell works its PWD out.
+        let mut env = env.to_vec();
+        if let Some(dir) = dir {
+            env.push(EnvVar {
+                name: "PWD",
+                value: dir.to_str().map(str::to_string),
+            });
+        }
+        // Pushed last, so a PWD naming dir is the environment's last entry.
+        let pwd_last = dir.is_some_and(|dir| dir.to_str().is_some());
+        let environment = child_environment(&env)?;
         let mut env_ptrs: Vec<*const c_char> = environment.iter().map(|c| c.as_ptr()).collect();
         env_ptrs.push(core::ptr::null());
+        let dir = dir
+            .map(|dir| {
+                CString::new(dir.as_os_str().as_bytes())
+                    .map_err(|_| Error::msg("a directory contains an interior NUL"))
+            })
+            .transpose()?;
+        let start_in = dir.as_deref().map(|path| StartIn { path, pwd_last });
 
-        // SAFETY: all pointers outlive the call; slave_path, the argv strings and the
-        // environment entries are NUL-terminated and stay alive through the fork. The
-        // child branch runs only async-signal-safe syscalls before exec (see the module
+        // SAFETY: all pointers outlive the call; slave_path, the directory, the argv strings
+        // and the environment entries are NUL-terminated and stay alive through the fork.
+        // The child branch runs only async-signal-safe syscalls before exec (see the module
         // header).
         let pid = unsafe {
             fork_child_in_pty(
                 slave_path.as_ptr(),
+                start_in,
                 &ptrs,
-                &env_ptrs,
+                &mut env_ptrs,
                 target == Target::Local,
             )
         };
@@ -628,6 +661,7 @@ unsafe extern "C" {
     -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn chdir(path: *const c_char) -> c_int;
     /// Variadic because POSIX says so: a third `mode_t` argument is read only when
     /// `flags` carries `O_CREAT` or `O_TMPFILE`. Declaring the two-argument form
     /// would be a different ABI than the `open` the C library exports.
@@ -723,9 +757,17 @@ fn set_winsize(master: RawFd, cols: usize, rows: usize) -> Result<()> {
     Ok(())
 }
 
+/// The directory a child starts in, and whether the PWD naming it is the last entry of
+/// its environment.
+#[derive(Clone, Copy)]
+struct StartIn<'a> {
+    path: &'a CStr,
+    pwd_last: bool,
+}
+
 /// Fork, and in the child put the slave on stdio, claim it as the controlling terminal
-/// when `claim_tty`, and exec `argv` with the environment `envp`. Returns the child pid to
-/// the parent, or -1 on a fork failure.
+/// when claim_tty, move into dir when one is given, and exec argv with the
+/// environment envp. Returns the child pid to the parent, or -1 on a fork failure.
 ///
 /// # Safety
 ///
@@ -737,8 +779,9 @@ fn set_winsize(master: RawFd, cols: usize, rows: usize) -> Result<()> {
 /// program), which the callers ensure.
 unsafe fn fork_child_in_pty(
     slave_path: *const c_char,
+    start_in: Option<StartIn<'_>>,
     argv: &[*const c_char],
-    envp: &[*const c_char],
+    envp: &mut [*const c_char],
     claim_tty: bool,
 ) -> c_int {
     // SAFETY: the caller upholds the contract above, and every call below is an
@@ -794,6 +837,17 @@ unsafe fn fork_child_in_pty(
         // a GPU driver exports. Without `close_range` (before Linux 5.9) only the slave closes.
         if ffi::close_from(3) != 0 && slave > 2 {
             close(slave);
+        }
+        // A directory that cannot be entered (gone, or not searchable) leaves the shell
+        // where this process is, which is where it would have started without one. PWD
+        // names the directory it was to start in, so it is cut off the end of the child's
+        // copy of the environment: the slot before the closing null.
+        if let Some(dir) = start_in
+            && chdir(dir.path.as_ptr()) != 0
+            && dir.pwd_last
+            && let Some(pwd) = envp.len().checked_sub(2).and_then(|at| envp.get_mut(at))
+        {
+            *pwd = core::ptr::null();
         }
         // `execve`, not `execvp`. POSIX's list of async-signal-safe functions has `execve` on
         // it and not `execvp`, and this is a post-`fork` child in a threaded process: `execvp`
@@ -1175,6 +1229,41 @@ mod tests {
         };
         assert_eq!(pty.cwd(), None);
         assert_eq!(pty.foreground_program(), None);
+    }
+
+    #[test]
+    fn a_shell_started_in_a_directory_is_there_and_its_pwd_says_so() {
+        let scratch = crate::testutil::ScratchDir::new("spawn-in");
+        let run = |argv: &[&str], dir: &Path| {
+            let launch = Launch::new(
+                argv.iter().map(|arg| arg.to_string()).collect(),
+                Target::Local,
+            );
+            Pty::spawn_in(80, 24, &launch, dir).map(drain)
+        };
+        let Ok(physical) = run(&["/bin/sh", "-c", "pwd -P"], scratch.path()) else {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        };
+        let dir = scratch.path().display().to_string();
+        assert_eq!(physical.trim_end(), dir);
+        // A shell checks an inherited PWD against its directory; printenv takes it as it
+        // is, as any program the shell setting names may.
+        let pwd = run(&["/usr/bin/printenv", "PWD"], scratch.path()).expect("printenv");
+        assert_eq!(pwd.trim_end(), dir, "PWD names the directory");
+
+        // A directory removed since it was saved still opens the tab, where this process is.
+        let gone = scratch.path().join("gone");
+        let physical = run(&["/bin/sh", "-c", "pwd -P"], &gone).expect("spawn without it");
+        let here = std::env::current_dir().expect("this process's directory");
+        let here = std::fs::canonicalize(here).expect("canonical");
+        assert_eq!(Path::new(physical.trim_end()), here);
+        let pwd = run(&["/usr/bin/printenv", "PWD"], &gone).expect("printenv");
+        assert_eq!(
+            pwd.trim_end(),
+            "",
+            "and no PWD names the directory it could not enter"
+        );
     }
 
     /// The value of a `/proc/<pid>/status` signal-mask line, as the 64-bit mask it

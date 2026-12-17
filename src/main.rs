@@ -6,7 +6,7 @@ fn main() {
     let invocation = match Invocation::parse(std::env::args().skip(1), stats_env) {
         Ok(invocation) => invocation,
         Err(arg) => {
-            eprintln!("bnkterm: unknown argument {arg:?}; {USAGE}");
+            eprintln!("bnkterm: cannot use the argument {arg:?}; {USAGE}");
             std::process::exit(2);
         }
     };
@@ -14,7 +14,7 @@ fn main() {
     let result = match invocation.mode {
         Mode::GpuProbe => app::gpu_probe(),
         Mode::Demo => unsafe { app::run_demo(invocation.verbosity) },
-        Mode::Run => unsafe { app::run(invocation.verbosity) },
+        Mode::Run => unsafe { app::run(invocation.verbosity, invocation.restore) },
     };
     if let Err(e) = result {
         eprintln!("bnkterm: {e}");

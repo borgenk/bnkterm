@@ -346,7 +346,7 @@ impl State {
             return;
         }
         let geom = self.layout.terminal;
-        if let Err(error) = self.tabs.open(geom, self.window_focused) {
+        if let Err(error) = self.tabs.open(geom, self.window_focused, None) {
             eprintln!("bnkterm: could not open tab: {error}");
         }
     }

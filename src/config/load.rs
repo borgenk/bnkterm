@@ -233,6 +233,9 @@ fn apply(
                 Duration::from_millis(value.parse().map_err(|_| number(value))?);
         }
 
+        "restore_tabs" => config.restore_tabs = on_or_off(field, value)?,
+        "restore_scrollback" => config.restore_scrollback = on_or_off(field, value)?,
+
         _ => match field.strip_prefix("color") {
             Some(rest) => {
                 let index: u8 = rest
@@ -280,6 +283,15 @@ fn color(value: &str) -> Result<Rgb, String> {
 
 fn number(value: &str) -> String {
     format!("{value:?} is not a number")
+}
+
+/// A switch's value: on or off.
+fn on_or_off(field: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(format!("{field} {other:?} is not on or off")),
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +400,31 @@ mod tests {
             clean("shell_notice_after off").shell_startup.warn_after,
             None
         );
+    }
+
+    #[test]
+    fn restoring_scrollback_is_off_until_turned_on() {
+        assert!(!clean("").restore_scrollback);
+        assert!(clean("restore_scrollback on").restore_scrollback);
+        let (config, problems) = parse("restore_scrollback yes");
+        assert!(
+            !config.restore_scrollback,
+            "a value it cannot read leaves the default"
+        );
+        assert_eq!(problems.len(), 1, "and is reported");
+    }
+
+    #[test]
+    fn restoring_tabs_is_on_until_turned_off() {
+        assert!(clean("").restore_tabs);
+        assert!(!clean("restore_tabs off").restore_tabs);
+        assert!(clean("restore_tabs off\nrestore_tabs on").restore_tabs);
+        let (config, problems) = parse("restore_tabs no");
+        assert!(
+            config.restore_tabs,
+            "a value it cannot read leaves the default"
+        );
+        assert_eq!(problems.len(), 1, "and is reported");
     }
 
     #[test]

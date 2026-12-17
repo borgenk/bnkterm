@@ -32,6 +32,7 @@ mod host_check;
 mod layout;
 mod message;
 mod present;
+mod saved;
 mod seat;
 mod tabs;
 mod terminal;
@@ -46,9 +47,11 @@ use self::host_check::HostChecks;
 use self::layout::{TerminalGeometry, WINDOW_PADDING, WindowLayout};
 use self::message::ToWindow;
 use self::present::GpuPresentation;
+use self::saved::WindowSave;
 use self::seat::PointerState;
 use self::tabs::Tabs;
 use self::terminal::TerminalCore;
+use crate::cli::Restore;
 use crate::config::{self, Config, FONT_SIZE_RANGE, TabBarConfig};
 // The app orchestrates the platform/render layers (which carry their own error
 // type) and the terminal core (which uses the crate-level one). It speaks the
@@ -69,6 +72,7 @@ use crate::platform::xkb::Xkb;
 use crate::pty;
 use crate::pty::{Launch, Target};
 use crate::render::gpu::TextGamma;
+use crate::saved_windows::{SavedScreens, SavedWindow};
 use crate::term_render::CellMetrics;
 
 /// The default font size in points. Converted to device pixels at the display's
@@ -127,16 +131,21 @@ impl Verbosity {
 }
 
 /// Open the window, spawn the user's shell, and run the terminal until the shell exits or
-/// the window is closed.
+/// the window is closed. restore says which saved window the start reopens, and the other
+/// saved windows are reopened in processes of their own.
 ///
 /// # Safety
 ///
 /// No other thread may exist yet: this removes the launch token from the environment.
-pub unsafe fn run(verbosity: Verbosity) -> crate::error::Result<()> {
-    // First, so every child spawned from here on, a local shell, `flatpak-spawn` or a
-    // link's `xdg-open`, starts without the token.
+pub unsafe fn run(verbosity: Verbosity, restore: Restore) -> crate::error::Result<()> {
+    // First, so every child spawned from here on, a local shell, flatpak-spawn, a link's
+    // xdg-open or another window's bnkterm, starts without the token.
     // SAFETY: the caller guarantees this is the only thread.
     let launch_token = unsafe { activation::take_launch_token() };
+    let config = load_config();
+    let Some(opening) = saved::open(restore, config.restore_tabs) else {
+        return Ok(());
+    };
     let host = flatpak_host();
     let shell = match &host {
         Some(host) => host.var("SHELL"),
@@ -158,9 +167,31 @@ pub unsafe fn run(verbosity: Verbosity) -> crate::error::Result<()> {
         ),
     };
     let launch = shell_launch(shell, shell_integration.as_ref(), host.is_some());
-    let mut state = State::new(false, verbosity, launch, launch_token)?;
-    state.bring_up()?;
+    let screens = config.restore_scrollback;
+    let mut state = State::new(config, false, verbosity, launch, launch_token)?;
+    if let Some(claim) = opening.claim {
+        state.reopen_screens = screens.then(|| claim.screens());
+        state.window_save = WindowSave::start(claim, opening.saved.as_ref(), screens);
+    }
+    state.reopen = opening.saved;
+    state.bring_up_surface()?;
+    // After this window's first frame is with the compositor, so it is the one the
+    // launcher's token activates.
+    if !state.closed {
+        saved::reopen_elsewhere(opening.others, verbosity);
+    }
+    state.run_until(|s| s.closed)?;
+    saved::finish(state);
     Ok(())
+}
+
+/// The user's config, with whatever in it could not be used said on stderr.
+fn load_config() -> Config {
+    let (config, problems) = config::load::load();
+    for problem in &problems {
+        eprintln!("bnkterm: {problem}");
+    }
+    config
 }
 
 /// The host side of the Flatpak sandbox this process runs in, or `None` outside one. A
@@ -209,6 +240,7 @@ pub unsafe fn run_demo(verbosity: Verbosity) -> crate::error::Result<()> {
     // SAFETY: the caller guarantees this is the only thread.
     let launch_token = unsafe { activation::take_launch_token() };
     let mut state = State::new(
+        load_config(),
         true,
         verbosity,
         Launch::new(Vec::new(), Target::Local),
@@ -233,6 +265,7 @@ const CAPTURE_SCALE_120: u32 = 240;
 #[cfg(test)]
 pub(crate) fn capture_demo_frame(path: &std::path::Path) -> crate::error::Result<()> {
     let mut state = State::new(
+        load_config(),
         true,
         Verbosity::Quiet,
         Launch::new(Vec::new(), Target::Local),
@@ -266,6 +299,7 @@ pub(crate) fn capture_demo_frame(path: &std::path::Path) -> crate::error::Result
 /// prints at any verbosity.
 pub fn gpu_probe() -> crate::error::Result<()> {
     State::new(
+        load_config(),
         true,
         Verbosity::Quiet,
         Launch::new(Vec::new(), Target::Local),
@@ -499,6 +533,14 @@ struct State {
     /// How chatty stderr is: quiet unless the user asked for the bring-up lines
     /// (`--verbose`) or the per-frame stats line (`--stats`).
     verbosity: Verbosity,
+    /// The saved tabs bring-up reopens in place of a single fresh shell, taken when it
+    /// does.
+    reopen: Option<SavedWindow>,
+    /// Where the reopened tabs' screens are read from, when screens are restored.
+    reopen_screens: Option<SavedScreens>,
+    /// This window among the saved windows, and when its tabs are next written. None for
+    /// a window that is not saved.
+    window_save: Option<WindowSave>,
 }
 
 impl State {
@@ -506,15 +548,12 @@ impl State {
     /// spawn one (`--demo`, `--gpu-probe`) pass an empty one. `launch_token` is the
     /// activation token the launcher passed in, which the first frame spends.
     fn new(
+        config: Config,
         demo: bool,
         verbosity: Verbosity,
         launch: Launch,
         launch_token: Option<String>,
     ) -> Result<Self> {
-        let (config, problems) = config::load::load();
-        for problem in &problems {
-            eprintln!("bnkterm: {problem}");
-        }
         let conn = Connection::connect()?;
         Self::with_config(conn, config, demo, verbosity, launch, launch_token)
     }
@@ -634,6 +673,9 @@ impl State {
             frame_callback: None,
             pending_layout: false,
             verbosity,
+            reopen: None,
+            reopen_screens: None,
+            window_save: None,
         })
     }
 
@@ -723,7 +765,15 @@ impl State {
         // Under `--verbose` bring-up says what it landed on; quiet by default, so
         // the first thing on stderr is the shell's, not ours.
         if !self.tabs.active().is_demo() {
-            let (cols, rows) = self.tabs.spawn_active_shell()?;
+            let (cols, rows) = match self.reopen.take() {
+                Some(saved) => self.tabs.reopen(
+                    &saved,
+                    self.reopen_screens.take().as_ref(),
+                    self.layout.terminal,
+                    self.window_focused,
+                )?,
+                None => self.tabs.spawn_active_shell(None)?,
+            };
             if self.verbosity.verbose() {
                 eprintln!("bnkterm: shell on a {cols}x{rows} grid.");
             }
@@ -781,8 +831,9 @@ impl State {
             self.update_pointer_shape();
             // Fire any blink toggle or key repeat that has come due, all against one
             // clock read: a timer that fires must disarm against the same instant its
-            // neighbours were judged by.
+            // neighbors were judged by. Changes to the tabs this turn arm the save first.
             let now = Instant::now();
+            self.note_saved_changes(now);
             self.service_timers(now)?;
             // Pace to the compositor, so a burst collapses into a single repaint. A
             // resize the configures have piled up rides the same pacing, and lands
@@ -794,6 +845,8 @@ impl State {
                 }
             }
             if done(self) {
+                // What this turn drew goes out before the caller acts on it.
+                self.conn.flush()?;
                 return Ok(());
             }
             self.conn.flush()?;
@@ -861,13 +914,14 @@ impl State {
     ///
     /// Ownership splits the obvious way. The blink, the fade, the bell, the
     /// synchronized-output hold and the debounced resize are the tabs' (they build the
-    /// frame and own the children); key repeat is the window's, which holds the
-    /// compositor's `repeat_info` and the key being held down.
+    /// frame and own the children); key repeat and saving the tabs are the window's, which
+    /// holds the compositor's repeat_info, the key being held down, and the saved window.
     fn service_timers(&mut self, now: Instant) -> Result<()> {
         self.tabs.service_due(now)?;
         if self.repeat_at.is_some_and(|at| at <= now) {
             self.fire_repeat()?;
         }
+        self.save_if_due(now);
         Ok(())
     }
 
@@ -905,8 +959,9 @@ impl State {
     }
 
     /// How long to block for input: the soonest of the pending cursor-blink, scrollbar
-    /// fade, corner-notice, and key-repeat deadlines and the moment a configure stops
-    /// waiting for the frame callback, or `None` (block indefinitely) when none is armed.
+    /// fade, corner-notice, key-repeat and tab-saving deadlines and the moment a configure
+    /// stops waiting for the frame callback, or None (block indefinitely) when none is
+    /// armed.
     /// The blink and fade deadlines are the core's; the others are the window's.
     ///
     /// `turn` is the instant the turn judged whether to draw, and `now` the clock as the
@@ -921,6 +976,7 @@ impl State {
         [
             self.tabs.next_deadline(now, self.frame_callback.is_some()),
             self.repeat_at,
+            self.save_due(),
             // Only while it was ahead when the turn judged the draw. One that had passed
             // by then was drawn, or is waiting on a buffer release, and waiting on it
             // again would spin. One that passed since is still owed its draw.

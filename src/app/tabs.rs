@@ -18,6 +18,7 @@
 //! ```
 
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ use crate::platform::host::Hostname;
 use crate::platform::verdict::Refusal;
 use crate::pty::{Launch, ZombieChild};
 use crate::render::display::DisplayList;
+use crate::saved_windows::{SavedScreen, SavedScreens, SavedTab, SavedWindow, ScreenKey};
 use crate::tab_bar::{self, BarGeom, Lift, Marker, Slot, TabLabel};
 
 /// One global gather budget per event-loop turn. Foreground output is parsed
@@ -51,6 +53,19 @@ pub(super) struct TabId(u64);
 struct TabEntry {
     id: TabId,
     core: TerminalCore,
+    /// Which saved screen is this tab's, for as long as it is open.
+    screen: ScreenKey,
+}
+
+/// What changed in the tabs as saved since the window last asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SavedChanges {
+    /// A tab opened, closed, moved or shown, or a shell changed directory.
+    pub(super) tabs: bool,
+    /// A tab closed because its shell ended.
+    pub(super) shell_ended: bool,
+    /// Output changed a tab's screen since the screen was last saved.
+    pub(super) screens: bool,
 }
 
 /// A tab drag in progress. The tab is held by identity, not index, because a
@@ -107,6 +122,11 @@ pub(super) struct Tabs {
     notice: Option<Notice>,
     /// Messages already translated from per-core facts into window actions.
     outbox: Vec<ToWindow>,
+    /// What changed in the tabs as saved since the window last asked, but for screens,
+    /// which each core keeps for itself.
+    saved_changes: SavedChanges,
+    /// The saved screen the next tab opened takes.
+    next_screen: ScreenKey,
 }
 
 impl Tabs {
@@ -138,18 +158,112 @@ impl Tabs {
             shell_startup,
             notice: None,
             outbox: Vec::new(),
+            saved_changes: SavedChanges::default(),
+            next_screen: ScreenKey::FIRST,
         };
         core.set_hostname(tabs.hostname.clone());
         let id = tabs.allocate_id();
-        tabs.entries.push(TabEntry { id, core });
+        let screen = tabs.allocate_screen();
+        tabs.entries.push(TabEntry { id, core, screen });
         tabs
     }
 
-    /// Spawn the first tab's shell, once the window has its granted size. Later tabs get
-    /// theirs from [`open`](Self::open); both go through the session's launch,
+    /// Spawn the first tab's shell, once the window has its granted size, in dir when one
+    /// is given. Later tabs get theirs from open; both go through the session's launch,
     /// which is why neither caller has to know them.
-    pub(super) fn spawn_active_shell(&mut self) -> Result<(usize, usize)> {
-        self.entries[self.active].core.spawn_shell(&self.launch)
+    pub(super) fn spawn_active_shell(&mut self, dir: Option<&Path>) -> Result<(usize, usize)> {
+        let dims = self.entries[self.active]
+            .core
+            .spawn_shell(&self.launch, dir)?;
+        self.saved_changes.tabs = true;
+        Ok(dims)
+    }
+
+    /// Reopen the saved window: the first tab's shell in this window's first tab, the rest
+    /// in tabs opened beside it, each in its directory and, given screens, showing what it
+    /// showed, and show the tab that was showing. Every tab keeps its saved screen. A later
+    /// tab whose shell cannot start is left out and said so; the first one's error is the
+    /// window's, as for a window opened fresh.
+    pub(super) fn reopen(
+        &mut self,
+        saved: &SavedWindow,
+        screens: Option<&SavedScreens>,
+        geom: TerminalGeometry,
+        window_focused: bool,
+    ) -> Result<(usize, usize)> {
+        // A tab with no saved screen takes one past every saved one, so no two tabs
+        // share one.
+        if let Some(last) = saved.tabs().filter_map(|tab| tab.screen).max() {
+            self.next_screen = last.next().unwrap_or(ScreenKey::FIRST);
+        }
+        let screen_of = |tab: &SavedTab<'_>| screens?.read(tab.screen?);
+        let mut tabs = saved.tabs();
+        let first = tabs.next().unwrap_or_default();
+        let first_key = first.screen.unwrap_or_else(|| self.allocate_screen());
+        if let Some(entry) = self.entries.get_mut(self.active) {
+            entry.screen = first_key;
+            if let Some(screen) = screen_of(&first) {
+                entry.core.restore_screen(&screen);
+            }
+        }
+        let dims = self.spawn_active_shell(first.dir_to_open())?;
+        let mut opened = vec![self.active_id()];
+        for tab in tabs {
+            let screen = tab.screen.unwrap_or_else(|| self.allocate_screen());
+            let restored = screen_of(&tab);
+            let id = self.open_as(geom, window_focused, tab.dir_to_open(), screen, restored);
+            if let Err(error) = &id {
+                eprintln!("bnkterm: could not reopen a tab: {error}");
+            }
+            opened.push(id.ok());
+        }
+        if let Some(&Some(id)) = opened.get(saved.active()) {
+            self.select(id, window_focused);
+        }
+        Ok(dims)
+    }
+
+    /// The tabs as they are saved: each shell's directory in order, the tab showing, and
+    /// with screens, the screen each tab's is saved as. None with no tab.
+    pub(super) fn saved(&self, screens: bool) -> Option<SavedWindow> {
+        let tabs: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| SavedTab {
+                screen: screens.then_some(entry.screen),
+                dir: entry.core.shell_dir(),
+            })
+            .collect();
+        SavedWindow::encode(self.active, &tabs)
+    }
+
+    /// What changed in the tabs as saved since the last call.
+    pub(super) fn take_saved_changes(&mut self) -> SavedChanges {
+        SavedChanges {
+            screens: self.entries.iter().any(|e| e.core.has_unsaved_screen()),
+            ..std::mem::take(&mut self.saved_changes)
+        }
+    }
+
+    /// Hand save every screen output has changed since it was last saved: its key, and
+    /// what it shows, or None when nothing on it is kept.
+    pub(super) fn save_screens(&mut self, mut save: impl FnMut(ScreenKey, Option<SavedScreen>)) {
+        for entry in &mut self.entries {
+            if entry.core.has_unsaved_screen() {
+                save(entry.screen, entry.core.save_screen());
+            }
+        }
+    }
+
+    /// A screen no tab holds: the one after the last given out, from the first again past
+    /// the largest.
+    fn allocate_screen(&mut self) -> ScreenKey {
+        let mut key = self.next_screen;
+        while self.entries.iter().any(|entry| entry.screen == key) {
+            key = key.next().unwrap_or(ScreenKey::FIRST);
+        }
+        self.next_screen = key.next().unwrap_or(ScreenKey::FIRST);
+        key
     }
 
     /// Number of live tabs.
@@ -182,13 +296,35 @@ impl Tabs {
         self.entries.get(self.active).map(|entry| entry.id)
     }
 
-    /// Open a live shell at the current geometry. Existing tabs are not touched
-    /// until PTY and gatherer startup both succeed.
-    pub(super) fn open(&mut self, geom: TerminalGeometry, window_focused: bool) -> Result<TabId> {
+    /// Open a live shell at the current geometry, in dir when one is given. Existing tabs
+    /// are not touched until PTY and gatherer startup both succeed.
+    pub(super) fn open(
+        &mut self,
+        geom: TerminalGeometry,
+        window_focused: bool,
+        dir: Option<&Path>,
+    ) -> Result<TabId> {
+        let screen = self.allocate_screen();
+        self.open_as(geom, window_focused, dir, screen, None)
+    }
+
+    /// Open, as the tab whose saved screen is screen, showing restored above its shell when
+    /// given.
+    fn open_as(
+        &mut self,
+        geom: TerminalGeometry,
+        window_focused: bool,
+        dir: Option<&Path>,
+        screen: ScreenKey,
+        restored: Option<SavedScreen>,
+    ) -> Result<TabId> {
         let mut core = TerminalCore::new(false, geom);
         core.set_theme(Rc::clone(&self.theme));
         core.set_hostname(self.hostname.clone());
-        if let Err(error) = core.spawn_shell(&self.launch) {
+        if let Some(restored) = &restored {
+            core.restore_screen(restored);
+        }
+        if let Err(error) = core.spawn_shell(&self.launch, dir) {
             if let Some(child) = core.into_child() {
                 self.reaping.push(child);
             }
@@ -202,10 +338,11 @@ impl Tabs {
             self.active_mut().acknowledge_program_status();
         }
         let id = self.allocate_id();
-        self.entries.push(TabEntry { id, core });
+        self.entries.push(TabEntry { id, core, screen });
         // A drag holds the active tab, which the new one replaces.
         self.drag = None;
         self.active = self.entries.len() - 1;
+        self.saved_changes.tabs = true;
         self.bar_dirty = true;
         self.rebuild_bar();
         self.queue_active_title();
@@ -221,7 +358,8 @@ impl Tabs {
         core.set_hostname(self.hostname.clone());
         core.feed_test_bytes(format!("\x1b]2;{title}\x07").as_bytes());
         let id = self.allocate_id();
-        self.entries.push(TabEntry { id, core });
+        let screen = self.allocate_screen();
+        self.entries.push(TabEntry { id, core, screen });
         self.bar_dirty = true;
         self.rebuild_bar();
     }
@@ -237,6 +375,7 @@ impl Tabs {
         if let Some(child) = entry.core.into_child() {
             self.reaping.push(child);
         }
+        self.saved_changes.tabs = true;
         self.bar_dirty = true;
         // A drag cannot outlive its own tab, nor the bar itself once a single tab
         // remains and there is nowhere left to drop. A *background* close leaves the
@@ -288,6 +427,7 @@ impl Tabs {
         let _ = self.active_mut().focus(window_focused);
         self.active_mut().acknowledge_program_status();
         self.active_mut().dirty = true;
+        self.saved_changes.tabs = true;
         self.bar_dirty = true;
         self.rebuild_bar();
         self.queue_active_title();
@@ -328,6 +468,7 @@ impl Tabs {
         let entry = self.entries.remove(self.active);
         self.entries.insert(target, entry);
         self.active = target;
+        self.saved_changes.tabs = true;
         self.bar_dirty = true;
         self.rebuild_bar();
         true
@@ -545,6 +686,7 @@ impl Tabs {
                 eprintln!("bnkterm: tab PTY read failed: errno {errno}");
             }
             self.close(id, window_focused);
+            self.saved_changes.shell_ended = true;
         }
         self.sweep_zombies();
 
@@ -774,7 +916,8 @@ impl Tabs {
     /// foreground program may have started or exited; when either changed and the bar
     /// is visible, rebuild and repaint it. Both are refreshed even for a lone tab so
     /// they are current the moment a second opens, while the bar work itself is
-    /// skipped when there is nothing to draw.
+    /// skipped when there is nothing to draw. The shell's own directory is read here
+    /// too, and a move is one more thing to save.
     fn note_settle(&mut self, index: usize, bytes: usize, more: bool) {
         if bytes == 0 {
             return;
@@ -783,6 +926,7 @@ impl Tabs {
         if more {
             return;
         }
+        self.saved_changes.tabs |= self.entries[index].core.refresh_shell_dir();
         if self.entries[index].core.refresh_process() && self.shows_bar() {
             self.bar_dirty = true;
             self.rebuild_bar();
@@ -1024,9 +1168,11 @@ mod tests {
         );
         for _ in 1..count {
             let id = tabs.allocate_id();
+            let screen = tabs.allocate_screen();
             tabs.entries.push(TabEntry {
                 id,
                 core: core(true, 80, 24),
+                screen,
             });
         }
         tabs
@@ -1358,7 +1504,7 @@ mod tests {
 
         tabs.begin_drag(ids[0], 0);
         tabs.drag_to(5); // lifted, still in slot 0
-        if tabs.open(geom(40, 10), false).is_err() {
+        if tabs.open(geom(40, 10), false, None).is_err() {
             eprintln!("fork/exec unavailable; skipping");
             return;
         }
@@ -1543,7 +1689,7 @@ mod tests {
         tabs.take_outbox();
         let dot = Marker::for_state(State::Done, &Theme::default());
         assert_eq!(markers(&tabs), [None, dot]);
-        if tabs.open(geom(80, 24), false).is_err() {
+        if tabs.open(geom(80, 24), false, None).is_err() {
             eprintln!("fork/exec unavailable; skipping");
             return;
         }
@@ -1568,7 +1714,7 @@ mod tests {
         );
         tabs.active_mut().feed_test_bytes(b"\x1b]2;build\x07");
         tabs.take_outbox();
-        if tabs.open(geom(40, 10), false).is_err() {
+        if tabs.open(geom(40, 10), false, None).is_err() {
             eprintln!("second PTY unavailable; skipping");
             return;
         }
@@ -1811,7 +1957,7 @@ mod tests {
             Launch::new(vec!["/bin/cat".to_string()], Target::Local),
             ShellStartupConfig::default(),
         );
-        if tabs.open(geom(40, 10), false).is_err() {
+        if tabs.open(geom(40, 10), false, None).is_err() {
             eprintln!("second PTY unavailable; skipping");
             return;
         }
@@ -1846,7 +1992,7 @@ mod tests {
             Launch::new(vec!["/bin/cat".to_string()], Target::Local),
             ShellStartupConfig::default(),
         );
-        if tabs.open(geom(40, 10), false).is_err() {
+        if tabs.open(geom(40, 10), false, None).is_err() {
             eprintln!("second PTY unavailable; skipping multi-tab PTY test");
             return;
         }
@@ -1891,5 +2037,218 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(tabs.reaping.is_empty(), "test children were reaped");
+    }
+
+    /// Tabs on a cols-wide grid whose every shell is /bin/sh -c script sh args..., with
+    /// the first tab not yet spawned.
+    fn tabs_running(cols: usize, script: &str, args: &[&str]) -> Tabs {
+        let argv = ["/bin/sh", "-c", script, "sh"]
+            .into_iter()
+            .chain(args.iter().copied());
+        Tabs::new(
+            core(false, cols, 10),
+            TabBarConfig::default(),
+            Rc::new(Theme::default()),
+            Hostname::default(),
+            Launch::new(argv.map(|arg| arg.to_string()).collect(), Target::Local),
+            ShellStartupConfig::default(),
+        )
+    }
+
+    /// Pump tabs until done holds, for up to five seconds.
+    fn pump_until(tabs: &mut Tabs, done: impl Fn(&Tabs) -> bool) -> bool {
+        let stop = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < stop {
+            let _ = tabs.pump_all(false);
+            if done(tabs) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The nth screen key.
+    fn screen_key(n: usize) -> ScreenKey {
+        let mut key = ScreenKey::FIRST;
+        for _ in 1..n {
+            key = key.next().expect("a key");
+        }
+        key
+    }
+
+    #[test]
+    fn a_saved_window_reopens_each_tab_in_its_directory_showing_what_it_showed() {
+        use crate::saved_windows::{Ending, Saver, Store};
+
+        let scratch = crate::testutil::ScratchDir::new("tabs-reopen");
+        let [a, b] = ["a", "b"].map(|name| {
+            let dir = scratch.path().join(name);
+            std::fs::create_dir(&dir).expect("a directory");
+            dir
+        });
+        let gone = scratch.path().join("gone/x");
+        // Wide enough for the paths, so each shell's report fits its row.
+        let cols = 400;
+        let store = Store::new(scratch.path().join("windows"));
+        let claim = store.create().expect("a window");
+        let id = claim.id();
+        let saver = Saver::start(claim, None).expect("saving");
+        let shown = |text: &str| {
+            SavedScreen::encode(cols, 10, |out| out.extend_from_slice(text.as_bytes()))
+        };
+        saver.screen(screen_key(4), shown("earlier in a\r\n"));
+        saver.screen(screen_key(2), shown("earlier in the gone one\r\n"));
+        let tabs = [
+            SavedTab {
+                screen: Some(screen_key(4)),
+                dir: Some(&a),
+            },
+            SavedTab {
+                screen: None,
+                dir: Some(&b),
+            },
+            SavedTab {
+                screen: Some(screen_key(2)),
+                dir: Some(&gone),
+            },
+        ];
+        saver.window(SavedWindow::encode(1, &tabs).expect("a window"));
+        saver.end(Ending::Keep);
+        let claim = store.claim_when_free(id).expect("free");
+        let saved = claim.read().expect("reads");
+
+        let mut tabs = tabs_running(cols, "pwd -P; exec sleep 10", &[]);
+        if tabs
+            .reopen(&saved, Some(&claim.screens()), geom(cols, 10), false)
+            .is_err()
+        {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let ids: Vec<_> = tabs.entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            tabs.active_id(),
+            Some(ids[1]),
+            "the tab that was showing shows"
+        );
+
+        let rows = |tabs: &Tabs| {
+            tabs.entries
+                .iter()
+                .map(|entry| {
+                    let row = |n| entry.core.row_string(n).trim_end().to_string();
+                    [row(0), row(1)]
+                })
+                .collect::<Vec<_>>()
+        };
+        let path = |dir: &Path| dir.display().to_string();
+        let wanted = [
+            ["earlier in a".to_string(), path(&a)],
+            [path(&b), String::new()],
+            ["earlier in the gone one".to_string(), path(scratch.path())],
+        ];
+        assert!(
+            pump_until(&mut tabs, |tabs| rows(tabs) == wanted),
+            "each shell runs where its tab was, a gone directory in the one above it, \
+             below what the tab showed: {:?}",
+            rows(&tabs)
+        );
+        let now = tabs.saved(true).expect("tabs");
+        let tab = |n: usize| now.tabs().nth(n).expect("a tab");
+        assert_eq!(now.active(), 1);
+        assert_eq!(
+            [tab(0).screen, tab(2).screen],
+            [Some(screen_key(4)), Some(screen_key(2))],
+            "a reopened tab keeps its screen"
+        );
+        assert_eq!(
+            tab(1).screen,
+            Some(screen_key(5)),
+            "a tab with none takes one past every saved one"
+        );
+        assert_eq!(tab(2).dir, Some(scratch.path()));
+        assert!(
+            tabs.saved(false)
+                .expect("tabs")
+                .tabs()
+                .all(|tab| tab.screen.is_none()),
+            "no screen is named when screens are not saved"
+        );
+    }
+
+    #[test]
+    fn showing_moving_and_closing_tabs_are_changes_to_save() {
+        let mut tabs = demo_tabs(3);
+        let ids: Vec<_> = tabs.entries.iter().map(|entry| entry.id).collect();
+        let tabs_changed = |tabs: &mut Tabs| tabs.take_saved_changes().tabs;
+        assert!(!tabs_changed(&mut tabs));
+        assert!(tabs.select(ids[1], false));
+        assert!(tabs_changed(&mut tabs), "showing another tab");
+        assert!(!tabs_changed(&mut tabs), "a change is taken once");
+        assert!(!tabs.select(ids[1], false));
+        assert!(
+            !tabs_changed(&mut tabs),
+            "showing the tab that shows changes nothing"
+        );
+        assert!(tabs.move_active(Dir::Next));
+        assert!(tabs_changed(&mut tabs), "moving a tab");
+        assert!(!tabs.close(ids[0], false));
+        let changes = tabs.take_saved_changes();
+        assert!(changes.tabs && !changes.shell_ended, "closing one");
+    }
+
+    #[test]
+    fn a_shell_that_changes_directory_is_saved_there_once_it_settles() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-cd");
+        let there = scratch.path().join("there");
+        std::fs::create_dir(&there).expect("a directory");
+        let script = r#"read -r _; cd "$1"; echo moved; read -r _; exit 0"#;
+        let mut tabs = tabs_running(40, script, &[there.to_str().expect("a UTF-8 path")]);
+        if tabs.spawn_active_shell(Some(scratch.path())).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let dir = |tabs: &Tabs| {
+            let saved = tabs.saved(false).expect("a tab");
+            saved
+                .tabs()
+                .next()
+                .and_then(|tab| tab.dir.map(Path::to_path_buf))
+        };
+        assert!(tabs.take_saved_changes().tabs, "a shell started");
+        assert_eq!(dir(&tabs).as_deref(), Some(scratch.path()));
+
+        tabs.active_mut().paste(b"go\n".to_vec()).expect("typed");
+        assert!(
+            pump_until(&mut tabs, |tabs| dir(tabs).as_deref() == Some(&there)),
+            "the shell's move is read when its output settles"
+        );
+        let changes = tabs.take_saved_changes();
+        assert!(changes.tabs, "and is a change to save");
+        assert!(changes.screens, "its output changed the screen");
+        let mut screens = Vec::new();
+        tabs.save_screens(|key, screen| screens.push((key, screen.is_some())));
+        assert_eq!(screens, [(ScreenKey::FIRST, true)]);
+        assert_eq!(
+            tabs.take_saved_changes(),
+            SavedChanges::default(),
+            "a saved screen is not saved again until output changes it"
+        );
+
+        tabs.open(geom(40, 10), false, None).expect("a second tab");
+        assert!(tabs.take_saved_changes().tabs, "opening a tab");
+        let first = tabs.entries[0].id;
+        assert!(tabs.select(first, false));
+        tabs.active_mut().paste(b"done\n".to_vec()).expect("typed");
+        assert!(
+            pump_until(&mut tabs, |tabs| tabs.len() == 1),
+            "the first shell ends"
+        );
+        assert!(
+            tabs.take_saved_changes().shell_ended,
+            "a tab closed by its shell ending is told apart from one the user closed"
+        );
     }
 }

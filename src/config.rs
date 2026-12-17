@@ -19,7 +19,7 @@ pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<u32> = 6..=72;
 pub const TAB_BAR_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 0..=256;
 
 /// The compiled defaults with the on-disk config layered over them.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Config {
     pub fonts: FontConfig,
     /// The grid font size in device pixels, when the user pinned one. `None` leaves the
@@ -29,6 +29,27 @@ pub struct Config {
     pub theme: Theme,
     pub tab_bar: TabBarConfig,
     pub shell_startup: ShellStartupConfig,
+    /// Whether each window's tabs are saved and reopened at the next start. Off, nothing
+    /// is written and nothing saved earlier is reopened.
+    pub restore_tabs: bool,
+    /// Whether what each tab shows, its history included, is saved with it and shown
+    /// again above its new shell. Off by default: it puts whatever was printed in a
+    /// terminal, passwords and keys a program echoed among it, in a file on disk.
+    pub restore_scrollback: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            fonts: FontConfig::default(),
+            font_size: None,
+            theme: Theme::default(),
+            tab_bar: TabBarConfig::default(),
+            shell_startup: ShellStartupConfig::default(),
+            restore_tabs: true,
+            restore_scrollback: false,
+        }
+    }
 }
 
 impl Default for FontConfig {

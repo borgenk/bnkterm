@@ -19,6 +19,7 @@ mod platform;
 pub mod program_status;
 pub mod pty;
 mod render;
+pub mod saved_windows;
 pub mod server;
 pub mod shell_integration;
 mod tab_bar;

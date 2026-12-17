@@ -4,6 +4,7 @@
 //! one non-blocking queue, so a child that stops reading costs latency, never the window.
 
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::app::message::ToWindow;
@@ -12,7 +13,7 @@ use crate::error::Result;
 use crate::gather::Gatherer;
 use crate::grid::ClipboardTarget;
 use crate::input;
-use crate::pty::{Launch, Pty, ZombieChild};
+use crate::pty::{Launch, Pty, Target, ZombieChild};
 
 /// How many bytes may sit queued for a child that is not reading.
 ///
@@ -46,15 +47,31 @@ const BELL_FLASH: Duration = Duration::from_millis(120);
 
 impl TerminalCore {
     /// Spawn the shell on a PTY sized to the current grid, returning the grid it
-    /// was sized to (for the startup log), started as `launch` says. Only the live path calls
-    /// this; demo mode never spawns a child. A gather thread is started on a
-    /// duplicate of the master
+    /// was sized to (for the startup log), started as launch says, in dir when one is
+    /// given. Only the live path calls this; demo mode never spawns a child. A gather
+    /// thread is started on a duplicate of the master
     /// fd to drain the child's output; if it cannot start (no eventfd or thread,
     /// which on Linux means the process is already out of descriptors or threads),
     /// shell startup fails cleanly rather than limping on.
-    pub(in crate::app) fn spawn_shell(&mut self, launch: &Launch) -> Result<(usize, usize)> {
+    pub(in crate::app) fn spawn_shell(
+        &mut self,
+        launch: &Launch,
+        dir: Option<&Path>,
+    ) -> Result<(usize, usize)> {
         let (cols, rows) = self.screen.dimensions();
-        self.spawn_pty(Pty::spawn(cols, rows, launch)?)
+        let pty = match dir {
+            Some(dir) => Pty::spawn_in(cols, rows, launch, dir)?,
+            None => Pty::spawn(cols, rows, launch)?,
+        };
+        let dims = self.spawn_pty(pty)?;
+        // The child may not have moved into dir yet, so /proc can still show this
+        // process's directory, for the label as for the tab's place. The first settle
+        // reads the shell's own.
+        if let Some(dir) = dir.filter(|_| launch.target() == Target::Local) {
+            self.shell_dir = Some(dir.to_path_buf());
+            self.cwd = Some(dir.to_path_buf());
+        }
+        Ok(dims)
     }
 
     /// [`spawn_shell`](Self::spawn_shell) against an explicitly named program instead of
@@ -95,6 +112,7 @@ impl TerminalCore {
         // Seed the directory label so a fresh tab shows its cwd before the shell
         // has printed a thing.
         self.cwd = self.pty.as_ref().and_then(Pty::cwd);
+        self.shell_dir = self.cwd.clone();
         Ok((cols, rows))
     }
 
@@ -426,6 +444,7 @@ impl TerminalCore {
     /// of row identity (see [`Self::prune_selection`]); what *does* end one outright is
     /// the user sending the child input (see [`Self::end_selection_on_input`]).
     pub(super) fn after_output(&mut self) {
+        self.unsaved_screen = true;
         self.prune_selection();
         self.refresh_hover();
         self.bump_cursor();

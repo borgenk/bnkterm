@@ -49,6 +49,7 @@ use crate::platform::host::Hostname;
 use crate::platform::scroll::Scrollbar;
 use crate::program_status::State;
 use crate::pty::{Pty, Target, TtyMode};
+use crate::saved_windows::SavedScreen;
 use crate::term_render::{LinkHover, Selection};
 use crate::vt::Parser;
 
@@ -231,6 +232,13 @@ pub(super) struct TerminalCore {
     /// labels the tab when no title or foreground job is known; `None` before the
     /// first read (or on a kernel without `/proc` and no shell report).
     cwd: Option<std::path::PathBuf>,
+    /// The shell's own working directory, as this machine's /proc reports it, re-read when
+    /// the tab's output settles. It is where the tab reopens, and it is not the label's
+    /// cwd: an OSC 7 there may name a directory on the far side of ssh. None until it
+    /// is first known, and always on a Flatpak host.
+    shell_dir: Option<std::path::PathBuf>,
+    /// Output has changed the screen since it was last saved.
+    unsaved_screen: bool,
     /// A foreground job's name (`comm`), re-read alongside `cwd`. Labels a tab with
     /// no explicit title, selects configured directory prefixes when a title is set,
     /// and marks a remote session. `None` at the original shell, before the first read,
@@ -285,6 +293,8 @@ impl TerminalCore {
             outbox: Vec::new(),
             last_title: String::new(),
             cwd: None,
+            shell_dir: None,
+            unsaved_screen: false,
             foreground: None,
         }
     }
@@ -385,7 +395,8 @@ impl TerminalCore {
     /// Re-read the working directory and foreground program from the child and
     /// report whether either changed, so the manager rebuilds the bar only when the
     /// label or the remote icon might change; the manager applies the cheap rebuild
-    /// without re-deriving here.
+    /// without re-deriving here. The directory /proc gives is the one refresh_shell_dir
+    /// last read, so a settle calls that first.
     pub(super) fn refresh_process(&mut self) -> bool {
         // The shell's own word (`OSC 7`) beats /proc, and it is not a matter of taste:
         // /proc tells us the working directory of the process on *this* machine, which is
@@ -396,7 +407,7 @@ impl TerminalCore {
             .screen
             .reported_cwd()
             .map(std::path::PathBuf::from)
-            .or_else(|| self.pty.as_ref().and_then(Pty::cwd));
+            .or_else(|| self.shell_dir.clone());
         let foreground = self.pty.as_ref().and_then(Pty::foreground_program);
         if cwd == self.cwd && foreground == self.foreground {
             return false;
@@ -404,6 +415,46 @@ impl TerminalCore {
         self.cwd = cwd;
         self.foreground = foreground;
         true
+    }
+
+    /// Re-read the shell's directory and report whether it moved. A read that fails keeps
+    /// the last one known: the shell is ending, and its tab goes with it.
+    pub(super) fn refresh_shell_dir(&mut self) -> bool {
+        match self.pty.as_ref().and_then(Pty::cwd) {
+            Some(dir) if self.shell_dir.as_ref() != Some(&dir) => {
+                self.shell_dir = Some(dir);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The shell's own working directory, as refresh_shell_dir last read it.
+    pub(in crate::app) fn shell_dir(&self) -> Option<&std::path::Path> {
+        self.shell_dir.as_deref()
+    }
+
+    /// Show what a saved tab showed, above where its new shell starts. For a core whose
+    /// shell has not been spawned. The saved bytes go through a parser of their own, so
+    /// one cut short leaves nothing pending for the shell's first output.
+    pub(in crate::app) fn restore_screen(&mut self, saved: &SavedScreen) {
+        self.screen
+            .restore_history(saved.cols(), saved.rows(), |screen| {
+                Parser::new().advance_bytes(screen, saved.contents());
+            });
+        self.dirty = true;
+    }
+
+    /// Whether output has changed the screen since it was last saved.
+    pub(in crate::app) fn has_unsaved_screen(&self) -> bool {
+        self.unsaved_screen
+    }
+
+    /// The screen as the next start restores it, or None when nothing on it is kept.
+    pub(in crate::app) fn save_screen(&mut self) -> Option<SavedScreen> {
+        self.unsaved_screen = false;
+        let (cols, rows) = self.screen.dimensions();
+        SavedScreen::encode(cols, rows, |out| self.screen.write_history(out))
     }
 
     /// Test-only visible row text for cross-tab PTY routing assertions.
