@@ -21,8 +21,11 @@
 //! A replay leaves out what belongs to the terminal showing the screen: the view's
 //! scroll position, queued replies, clipboard writes and the bell. It also leaves out
 //! program status records, and the alt buffer's cells while the primary is showing.
+//!
+//! A saved history is the rows alone, written the same way: what a tab showed, put back
+//! above a new shell at the next start, with none of the modes the old programs left.
 
-use crate::grid::buffer::{Buffer, Charsets, Cursor, Pen, Row, TAB_WIDTH};
+use crate::grid::buffer::{Buffer, Charsets, Cursor, Pen, Row, TAB_WIDTH, default_tabs};
 use crate::grid::reply::push_sgr_params;
 use crate::grid::*;
 use crate::platform::bytes::{push_decimal, push_hex_nibble};
@@ -78,6 +81,97 @@ impl Screen {
             .out
             .push(if self.charsets.gl_is_g1 { 0x0e } else { 0x0f });
     }
+
+    /// Append the primary screen's rows, history first, as the bytes that rebuild them on
+    /// a screen of the same size, and leave that screen's cursor at the start of the line
+    /// after them. The rows stop after the last one with anything on it, or where the
+    /// shell's last prompt starts when no command was entered at it, so a new shell's
+    /// prompt takes that one's place. Nothing else is written: no mode, title or color a
+    /// program set, and nothing of the alt screen.
+    pub fn write_history(&self, out: &mut Vec<u8>) {
+        let buffer = &self.primary;
+        let end = history_end(buffer, &self.prompts);
+        if end == 0 {
+            return;
+        }
+        let mut replay = Replay {
+            screen: self,
+            out,
+            style: Style::default(),
+            link: LinkId::NONE,
+            origin: false,
+            charsets: Charsets::default(),
+        };
+        let marks = prompt_marks(buffer, &self.prompts);
+        let written = replay.rows(buffer, &marks, end);
+        replay.set_style(Style::default());
+        replay.set_link(LinkId::NONE);
+        replay.out.extend_from_slice(b"\r\n");
+        // A last command that printed nothing here (cd, or a program on the alt screen)
+        // has its output and end marked on the row the cut prompt starts on, which is the
+        // row the cursor is on now.
+        let rest = marks.get(written..).unwrap_or_default();
+        for &(_, mark) in rest
+            .iter()
+            .take_while(|(_, mark)| !matches!(mark, Mark::Start))
+        {
+            replay.mark(mark);
+        }
+    }
+
+    /// Make this screen's primary rows the ones feed builds on a new screen of cols by
+    /// rows, rewrapped to this screen's size. For a screen no output has reached yet.
+    ///
+    /// Only the rows, their history, their prompt marks and the cursor are taken from what
+    /// feed builds. A mode, a title, a reply, a clipboard write or the alt screen in what
+    /// it was fed goes with the screen it was fed to, so a damaged saved history cannot
+    /// reach the shell that starts below it.
+    pub fn restore_history(&mut self, cols: usize, rows: usize, feed: impl FnOnce(&mut Screen)) {
+        let (keep_cols, keep_rows) = self.dimensions();
+        let mut restored = Screen::new(cols, rows);
+        restored.hostname = self.hostname.clone();
+        feed(&mut restored);
+        let mut primary = restored.primary;
+        primary.saved = None;
+        primary.scroll_top = 0;
+        primary.scroll_bottom = primary.rows.saturating_sub(1);
+        primary.tabs = default_tabs(primary.cols);
+        primary.cursor.pending_wrap = false;
+        self.alt = Buffer::new(primary.cols, primary.rows, 0);
+        self.primary = primary;
+        self.on_alt = false;
+        self.styles = restored.styles;
+        self.links = restored.links;
+        // The shell that marked these is gone, so every command at them is over: no
+        // status a new shell reports lands on one, and none is held back from a rewrap as
+        // the prompt being typed at.
+        self.prompts = restored.prompts;
+        for prompt in &mut self.prompts {
+            prompt.ended = true;
+        }
+        self.epoch = restored.epoch;
+        self.pen = Pen::default();
+        self.pen_style = (Style::default(), StyleId::DEFAULT);
+        self.cluster_anchor = None;
+        self.last_printed = None;
+        self.view_offset = 0;
+        self.resize(keep_cols, keep_rows);
+    }
+}
+
+/// Where a saved history stops: after the last row with anything on it, or at the start of
+/// the shell's last prompt while no command has been entered at it.
+fn history_end(buffer: &Buffer, prompts: &[Prompt]) -> usize {
+    let mut end = buffer.scrollback.len() + buffer.lines.len();
+    let blank = |row: &Row| text_end(row, buffer.cols) == 0 && !row.wrapped;
+    while end > 0 && buffer.stream_row(end - 1).is_some_and(blank) {
+        end -= 1;
+    }
+    let waiting = prompts
+        .last()
+        .filter(|prompt| prompt.output.is_none())
+        .and_then(|prompt| buffer.stream_index(prompt.row));
+    waiting.map_or(end, |row| end.min(row))
 }
 
 /// A replay being written, with the receiving terminal's state as the bytes so far
@@ -159,7 +253,11 @@ impl Replay<'_> {
         self.set_origin(false);
         self.set_charsets(Charsets::default());
         self.out.extend_from_slice(b"\x1b[H");
-        self.rows(buffer, prompts);
+        self.rows(
+            buffer,
+            &prompt_marks(buffer, prompts),
+            buffer.scrollback.len() + buffer.lines.len(),
+        );
         self.tab_stops(buffer);
         if buffer.scroll_top != 0 || buffer.scroll_bottom + 1 != buffer.rows {
             self.out.extend_from_slice(b"\x1b[");
@@ -185,11 +283,10 @@ impl Replay<'_> {
         }
     }
 
-    /// Every row of a buffer, history first, printed from the home position.
-    fn rows(&mut self, buffer: &Buffer, prompts: &[Prompt]) {
-        let marks = prompt_marks(buffer, prompts);
+    /// The first count rows of a buffer, history first, printed from the home position,
+    /// with the prompt marks on them. Returns how many of marks it wrote.
+    fn rows(&mut self, buffer: &Buffer, marks: &[(usize, Mark)], count: usize) -> usize {
         let mut next_mark = 0;
-        let count = buffer.scrollback.len() + buffer.lines.len();
         // Whether the row above wrapped into this one, in which case the cursor is
         // still on that row until this row's first cell prints.
         let mut continues = false;
@@ -197,7 +294,7 @@ impl Replay<'_> {
             let Some(row) = buffer.stream_row(index) else {
                 break;
             };
-            let next = buffer.stream_row(index + 1);
+            let next = buffer.stream_row(index + 1).filter(|_| index + 1 < count);
             let cols = row.cells.len().min(buffer.cols);
             let wraps = row.wrapped && next.is_some();
             // A row that wraps is printed through its last column, so the glyph that
@@ -234,6 +331,7 @@ impl Replay<'_> {
                 self.out.extend_from_slice(b"\r\n");
             }
         }
+        next_mark
     }
 
     /// Print the cell at a column and return the column after it, two on for a wide

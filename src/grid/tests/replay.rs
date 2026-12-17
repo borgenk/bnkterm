@@ -552,3 +552,164 @@ fn generated_streams_replay() {
         }
     }
 }
+
+/// The primary screen's rows, history first, each up to its last character.
+fn lines(s: &Screen) -> Vec<String> {
+    let b = &s.primary;
+    (0..b.scrollback.len() + b.lines.len())
+        .filter_map(|index| b.stream_row(index))
+        .map(|row| {
+            let text: String = row.cells.iter().map(|&cell| s.resolve(cell).rune).collect();
+            text.trim_end().to_string()
+        })
+        .collect()
+}
+
+/// A screen of cols by rows given back what s saved.
+fn restored(s: &Screen, cols: usize, rows: usize) -> Screen {
+    let (saved_cols, saved_rows) = s.dimensions();
+    let mut bytes = Vec::new();
+    s.write_history(&mut bytes);
+    let mut copy = Screen::new(cols, rows);
+    copy.restore_history(saved_cols, saved_rows, |screen| feed(screen, &bytes));
+    copy
+}
+
+#[test]
+fn a_saved_history_comes_back_above_where_a_new_prompt_starts() {
+    let mut s = Screen::with_scrollback(20, 4, 100);
+    feed(&mut s, b"\x1b]133;A\x1b\\$ ls\r\n\x1b]133;C\x1b\\");
+    feed(&mut s, b"\x1b[1;34mone\x1b[0m\r\ntwo\r\n\x1b]133;D;0\x1b\\");
+    // The prompt the shell is waiting at, with a command typed but not entered.
+    feed(&mut s, b"\x1b]133;A\x1b\\$ make inst");
+    let copy = restored(&s, 20, 4);
+    assert_eq!(lines(&copy), ["$ ls", "one", "two", ""]);
+    assert_eq!(
+        copy.cursor(),
+        (3, 0),
+        "the new shell starts on the line after"
+    );
+    let one = copy.resolve(copy.primary.stream_row(1).expect("a row").cells[0]);
+    assert_eq!(
+        one.fg,
+        s.resolve(s.primary.stream_row(1).expect("a row").cells[0])
+            .fg
+    );
+    let prompt = copy.prompts().first().expect("the finished prompt");
+    assert_eq!((prompt.exit, prompt.ended), (Some(0), true));
+    assert_eq!(
+        copy.prompts().len(),
+        1,
+        "the waiting one is the new shell's to mark"
+    );
+
+    // Without shell marks, everything down to the last row with text on it is kept.
+    let mut plain = Screen::new(20, 6);
+    feed(&mut plain, b"first\r\nsecond\r\nuser@host $ ");
+    assert_eq!(
+        lines(&restored(&plain, 20, 6)),
+        ["first", "second", "user@host $", "", "", ""]
+    );
+}
+
+#[test]
+fn a_saved_history_rewraps_to_the_size_it_comes_back_at() {
+    let mut s = Screen::with_scrollback(10, 3, 100);
+    feed(&mut s, b"abcdefghijklmno\r\nshort\r\nend");
+    let wider = restored(&s, 20, 3);
+    assert_eq!(lines(&wider), ["abcdefghijklmno", "short", "end", ""]);
+    assert_eq!(wider.dimensions(), (20, 3));
+    let narrower = restored(&s, 5, 3);
+    assert_eq!(
+        lines(&narrower),
+        ["abcde", "fghij", "klmno", "short", "end", ""]
+    );
+    assert_eq!(narrower.dimensions(), (5, 3));
+}
+
+#[test]
+fn a_saved_history_keeps_how_its_last_command_ended() {
+    // Commands that print nothing on the primary screen: their output and end are marked
+    // on the row the waiting prompt starts on.
+    let mut s = Screen::with_scrollback(20, 6, 100);
+    feed(
+        &mut s,
+        b"\x1b]133;A\x1b\\$ cd x\r\n\x1b]133;C\x1b\\\x1b]133;D;0\x1b\\",
+    );
+    feed(
+        &mut s,
+        b"\x1b]133;A\x1b\\$ false\r\n\x1b]133;C\x1b\\\x1b]133;D;1\x1b\\",
+    );
+    feed(&mut s, b"\x1b]133;A\x1b\\$ ");
+    let mut copy = restored(&s, 20, 6);
+    assert_eq!(lines(&copy)[..3], ["$ cd x", "$ false", ""]);
+    // The new shell reports a status before its first prompt, as the zsh integration does.
+    feed(&mut copy, b"\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ ");
+    let how: Vec<_> = copy
+        .prompts()
+        .iter()
+        .map(|p| (p.output.is_some(), p.ended, p.exit))
+        .collect();
+    assert_eq!(
+        how,
+        [
+            (true, true, Some(0)),
+            (true, true, Some(1)),
+            (false, false, None)
+        ]
+    );
+}
+
+#[test]
+fn a_saved_history_rewraps_below_a_prompt_nothing_was_entered_at() {
+    // Enter at an empty prompt, or Ctrl+C, sends no C, so that prompt never had output,
+    // and fish sends no D for it either. It is over all the same, and it and what follows
+    // it rewrap.
+    let mut s = Screen::with_scrollback(20, 6, 100);
+    feed(&mut s, b"\x1b]133;A\x1b\\$\r\n");
+    feed(&mut s, b"\x1b]133;A\x1b\\$ cat\r\n\x1b]133;C\x1b\\");
+    feed(&mut s, &[b'a'; 30]);
+    feed(&mut s, b"\r\n\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ ");
+    feed(&mut s, &[b'b'; 25]);
+    feed(&mut s, b"^C\r\n\x1b]133;A\x1b\\$ ");
+    let narrower = restored(&s, 10, 6);
+    assert_eq!(
+        lines(&narrower)[..8],
+        [
+            "$",
+            "$ cat",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "aaaaaaaaaa",
+            "$ bbbbbbbb",
+            "bbbbbbbbbb",
+            "bbbbbbb^C"
+        ]
+    );
+}
+
+#[test]
+fn nothing_but_the_rows_survives_a_restore() {
+    let mut copy = Screen::new(20, 4);
+    // What a damaged file could hold: modes, a title, queries, a clipboard write, a
+    // scroll region, and the alt screen.
+    let hostile = b"kept\r\n\x1b[?1000h\x1b[?2004h\x1b[?1h\x1b]2;title\x07\x1b[c\x1b[6n\
+        \x1b]52;c;aGk=\x07\x1b[2;3r\x1b[31m\x1b]8;;https://example.test\x1b\\\x1b[?1049hgone";
+    copy.restore_history(20, 4, |screen| feed(screen, hostile));
+    assert!(!copy.on_alt, "back on the primary");
+    assert_eq!(lines(&copy)[0], "kept");
+    assert!(copy.responses.is_empty(), "no reply reaches the new shell");
+    assert!(copy.clipboard_writes.is_empty());
+    assert_eq!(copy.title, "");
+    assert!(!copy.bracketed_paste && !copy.app_cursor_keys);
+    assert_eq!(copy.mouse, MouseMode::default());
+    assert_eq!(
+        (copy.primary.scroll_top, copy.primary.scroll_bottom),
+        (0, 3)
+    );
+    assert_eq!(
+        copy.pen,
+        Pen::default(),
+        "printing starts in the default rendition"
+    );
+}

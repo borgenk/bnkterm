@@ -321,7 +321,10 @@ impl Screen {
                     .next()
                     .and_then(|f| std::str::from_utf8(f).ok())
                     .and_then(|f| f.trim().parse::<i32>().ok());
-                if let Some(p) = self.prompts.last_mut() {
+                // A command ends once. A prompt that already ended has none left to end:
+                // a shell starting below a restored history reports a status before its
+                // first prompt, and it is not the old command's.
+                if let Some(p) = self.prompts.last_mut().filter(|p| !p.ended) {
                     p.exit = exit.or(p.exit);
                     p.ended = true;
                 }
