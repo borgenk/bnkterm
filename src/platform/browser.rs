@@ -9,6 +9,7 @@
 use std::process::{Command, Stdio};
 
 use crate::platform::error::{Error, Result};
+use crate::platform::ffi;
 
 /// The schemes we are willing to open, and so also exactly the schemes
 /// [`crate::platform::link`] detects: a link the app decorates and then refuses to
@@ -86,6 +87,7 @@ fn xdg_open(url: &str, activation_token: Option<&str>, opener: Opener) -> Comman
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    ffi::inherit_only_stdio(&mut command);
     command
 }
 

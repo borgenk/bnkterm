@@ -561,6 +561,34 @@ pub(crate) unsafe fn close_from(first: c_uint) -> c_long {
     }
 }
 
+/// close_range's flag that marks the fds close-on-exec and closes none (Linux 5.11).
+const CLOSE_RANGE_CLOEXEC: c_long = 1 << 2;
+
+/// Give a child started by command only the fds it is handed (its stdin, stdout and
+/// stderr). Every other fd this process holds is closed at the child's exec, including
+/// the ones a driver or library opened without close-on-exec, which a long-lived child
+/// would otherwise keep alive (an exported GPU buffer, a sync file). Before Linux 5.11
+/// the child inherits them as before.
+pub(crate) fn inherit_only_stdio(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the hook runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed. It makes one raw syscall that neither
+    // allocates nor takes a lock. Marking close-on-exec closes nothing before the exec, so
+    // the fd std reports a failed exec through still works.
+    unsafe {
+        command.pre_exec(|| {
+            let first: c_long = 3;
+            syscall(
+                SYS_CLOSE_RANGE,
+                first,
+                c_long::from(c_uint::MAX),
+                CLOSE_RANGE_CLOEXEC,
+            );
+            Ok(())
+        });
+    }
+}
+
 /// The original, version-0 layout of `struct perf_event_attr` (linux/perf_event.h). The
 /// kernel accepts this shorter struct and treats the later fields as zero.
 #[repr(C)]
@@ -1313,6 +1341,30 @@ pub(crate) fn open_any_render_node() -> Option<OwnedFd> {
 mod tests {
     use crate::platform::ffi::*;
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_child_started_with_only_stdio_holds_no_other_fd() {
+        // A dup without close-on-exec stands in for an fd a driver opened. It is placed
+        // high so a shell's own opens cannot land on its number.
+        const F_DUPFD: c_int = 0;
+        let (read_end, _write_end) = pipe().unwrap();
+        let raw = unsafe { fcntl(read_end.as_raw_fd(), F_DUPFD, 200 as c_int) };
+        assert!(raw >= 200, "dup failed");
+        let leaked = unsafe { OwnedFd::from_raw_fd(raw) };
+        let probe = format!("test -e /proc/self/fd/{raw} && echo held || echo shed");
+        let held = |command: &mut std::process::Command| {
+            let output = command.output().expect("sh runs");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let mut plain = std::process::Command::new("/bin/sh");
+        plain.args(["-c", &probe]);
+        assert_eq!(held(&mut plain), "held", "a plain child inherits it");
+        let mut only_stdio = std::process::Command::new("/bin/sh");
+        only_stdio.args(["-c", &probe]);
+        inherit_only_stdio(&mut only_stdio);
+        assert_eq!(held(&mut only_stdio), "shed");
+        drop(leaked);
+    }
 
     #[test]
     fn a_bounded_read_returns_everything_a_sender_writes_then_closes() {
