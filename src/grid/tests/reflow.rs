@@ -735,6 +735,19 @@ fn reflow_still_reflows_output_above_the_idle_prompt() {
 }
 
 #[test]
+fn a_running_command_rewraps_below_a_prompt_nothing_was_entered_at() {
+    // Enter at an empty prompt sends no C, so that prompt never has output. Only the
+    // newest prompt, while it is the one being typed at, is left for the shell to redraw;
+    // a command running below an older one rewraps.
+    let mut s = Screen::new(10, 6);
+    feed(&mut s, b"\x1b]133;A\x07$\r\n");
+    feed(&mut s, b"\x1b]133;A\x07$ make\r\n\x1b]133;C\x07");
+    feed(&mut s, b"abcdefghijklmno"); // wraps: "abcdefghij" | "klmno"
+    s.resize(20, 6);
+    assert_eq!(s.row_string(2).trim_end(), "abcdefghijklmno");
+}
+
+#[test]
 fn a_resize_rewraps_a_soft_wrapped_line() {
     // Reflow re-lays a wrapped line to the new width: it wraps only while it does not
     // fit, and rejoins onto one row once it does. (Before reflow this checked the wrap

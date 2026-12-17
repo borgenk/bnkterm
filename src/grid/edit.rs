@@ -891,17 +891,17 @@ impl Screen {
             // Width changed: rewrap the primary, re-deriving the view, and translate the
             // primary's prompt marks through the reflow.
             //
-            // The live prompt is left for the shell to repaint: freeze from the last idle
-            // prompt mark (one with no command output yet — the input the user is sitting at)
-            // down to the bottom, never below the cursor. Everything above it, including a
-            // finished command's output, still reflows.
+            // The live prompt is left for the shell to repaint: freeze from the newest
+            // prompt mark while it is idle (no command output yet and not ended, the input
+            // the user is sitting at) down to the bottom, never below the cursor. Everything
+            // above it, an older prompt nothing was entered at included, still reflows, and
+            // so does a running command's output.
             let old_count = self.primary.scrollback.len() + self.primary.rows;
             let cursor_idx = self.primary.scrollback.len() + self.primary.cursor.row;
             let frozen_from = self
                 .prompts
-                .iter()
-                .rev()
-                .find(|p| p.output.is_none())
+                .last()
+                .filter(|p| p.output.is_none() && !p.ended)
                 .and_then(|p| self.primary.stream_index(p.row))
                 .map(|idx| idx.min(cursor_idx))
                 .unwrap_or(old_count);
