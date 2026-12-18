@@ -120,6 +120,22 @@ pub(crate) struct Pen<'a> {
 impl Pen<'_> {
     /// Write `text` on `line`, starting `col` cells in from the padding.
     pub(crate) fn write(&mut self, line: i32, col: i32, text: &str) {
+        self.write_ink(line, col, text, self.fg, FontStyle::Regular);
+    }
+
+    /// Write text as write does, in fg and style.
+    pub(crate) fn write_styled(
+        &mut self,
+        line: i32,
+        col: i32,
+        text: &str,
+        fg: Rgb,
+        style: FontStyle,
+    ) {
+        self.write_ink(line, col, text, fg.to_u32(), style);
+    }
+
+    fn write_ink(&mut self, line: i32, col: i32, text: &str, fg: u32, style: FontStyle) {
         let m = self.metrics;
         term_render::push_cell_text(
             self.out,
@@ -130,9 +146,9 @@ impl Pen<'_> {
             m,
             FaceKey::Prose {
                 size: m.size,
-                style: FontStyle::Regular,
+                style,
             },
-            self.fg,
+            fg,
             self.plate,
         );
     }

@@ -8,6 +8,7 @@ pub mod load;
 
 use crate::color::{Rgb, Theme};
 use crate::platform::freetype::FontConfig;
+use crate::program_resume::CommandPattern;
 use std::time::Duration;
 
 /// Valid device-pixel font sizes for configuration and display scaling.
@@ -36,6 +37,10 @@ pub struct Config {
     /// again above its new shell. Off by default: it puts whatever was printed in a
     /// terminal, passwords and keys a program echoed among it, in a file on disk.
     pub restore_scrollback: bool,
+    /// The commands a reopened tab runs at its first prompt without asking, one
+    /// resume_without_asking line each. Any other command a program reported waits for
+    /// the user to answer.
+    pub resume_without_asking: Vec<CommandPattern>,
 }
 
 impl Default for Config {
@@ -48,6 +53,7 @@ impl Default for Config {
             shell_startup: ShellStartupConfig::default(),
             restore_tabs: true,
             restore_scrollback: false,
+            resume_without_asking: Vec::new(),
         }
     }
 }

@@ -34,9 +34,11 @@ use crate::notice::{Notice, Phase};
 use crate::platform::freetype::Fonts;
 use crate::platform::host::Hostname;
 use crate::platform::verdict::Refusal;
+use crate::program_resume::CommandPattern;
 use crate::pty::{Launch, ZombieChild};
 use crate::render::display::DisplayList;
 use crate::saved_windows::{SavedScreen, SavedScreens, SavedTab, SavedWindow, ScreenKey};
+use crate::shell_integration::Shell;
 use crate::tab_bar::{self, BarGeom, Lift, Marker, Slot, TabLabel};
 
 /// One global gather budget per event-loop turn. Foreground output is parsed
@@ -60,10 +62,12 @@ struct TabEntry {
 /// What changed in the tabs as saved since the window last asked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SavedChanges {
-    /// A tab opened, closed, moved or shown, or a shell changed directory.
+    /// A tab opened, closed, moved or shown, a shell changed directory, a program
+    /// reported how to start it again, or a reopened tab's offer was answered.
     pub(super) tabs: bool,
-    /// A tab closed because its shell ended.
-    pub(super) shell_ended: bool,
+    /// A tab closed because its shell ended, or a program that reported how to start it
+    /// again ended.
+    pub(super) ended: bool,
     /// Output changed a tab's screen since the screen was last saved.
     pub(super) screens: bool,
 }
@@ -122,11 +126,18 @@ pub(super) struct Tabs {
     notice: Option<Notice>,
     /// Messages already translated from per-core facts into window actions.
     outbox: Vec<ToWindow>,
-    /// What changed in the tabs as saved since the window last asked, but for screens,
-    /// which each core keeps for itself.
+    /// What changed in the tabs as saved since the window last asked, but for screens
+    /// and answered offers, which each core keeps for itself.
     saved_changes: SavedChanges,
     /// The saved screen the next tab opened takes.
     next_screen: ScreenKey,
+    /// Whether every tab keeps what its programs report would start them again, as the
+    /// tabs of a window that is saved do.
+    keep_commands: bool,
+    /// The shell a reopened tab's command is typed in for, when one it can be written for.
+    shell: Option<Shell>,
+    /// The commands a reopened tab runs without asking.
+    unasked: Vec<CommandPattern>,
 }
 
 impl Tabs {
@@ -160,6 +171,9 @@ impl Tabs {
             outbox: Vec::new(),
             saved_changes: SavedChanges::default(),
             next_screen: ScreenKey::FIRST,
+            keep_commands: false,
+            shell: None,
+            unasked: Vec::new(),
         };
         core.set_hostname(tabs.hostname.clone());
         let id = tabs.allocate_id();
@@ -168,22 +182,36 @@ impl Tabs {
         tabs
     }
 
+    /// Keep what the programs in every tab opened from here on report would start them
+    /// again, and type a reopened tab's command in written for shell: at once for one
+    /// unasked matches, and once the user answers for any other. Nothing is kept without
+    /// a shell.
+    pub(super) fn keep_commands(&mut self, shell: Option<Shell>, unasked: Vec<CommandPattern>) {
+        // A command is only ever offered written for a shell, so a tab whose shell has no
+        // integration keeps none and gives its shell no token.
+        self.keep_commands = shell.is_some();
+        self.shell = shell;
+        self.unasked = unasked;
+    }
+
     /// Spawn the first tab's shell, once the window has its granted size, in dir when one
     /// is given. Later tabs get theirs from open; both go through the session's launch,
     /// which is why neither caller has to know them.
     pub(super) fn spawn_active_shell(&mut self, dir: Option<&Path>) -> Result<(usize, usize)> {
-        let dims = self.entries[self.active]
-            .core
-            .spawn_shell(&self.launch, dir)?;
+        let dims =
+            self.entries[self.active]
+                .core
+                .spawn_shell(&self.launch, dir, self.keep_commands)?;
         self.saved_changes.tabs = true;
         Ok(dims)
     }
 
     /// Reopen the saved window: the first tab's shell in this window's first tab, the rest
     /// in tabs opened beside it, each in its directory and, given screens, showing what it
-    /// showed, and show the tab that was showing. Every tab keeps its saved screen. A later
-    /// tab whose shell cannot start is left out and said so; the first one's error is the
-    /// window's, as for a window opened fresh.
+    /// showed, and show the tab that was showing. A tab saved with a command starts in the
+    /// command's directory and types the command in at its first prompt. Every tab keeps
+    /// its saved screen. A later tab whose shell cannot start is left out and said so; the
+    /// first one's error is the window's, as for a window opened fresh.
     pub(super) fn reopen(
         &mut self,
         saved: &SavedWindow,
@@ -196,22 +224,20 @@ impl Tabs {
         if let Some(last) = saved.tabs().filter_map(|tab| tab.screen).max() {
             self.next_screen = last.next().unwrap_or(ScreenKey::FIRST);
         }
-        let screen_of = |tab: &SavedTab<'_>| screens?.read(tab.screen?);
         let mut tabs = saved.tabs();
         let first = tabs.next().unwrap_or_default();
         let first_key = first.screen.unwrap_or_else(|| self.allocate_screen());
+        let (dir, prepare) = self.reopening(&first, screens);
         if let Some(entry) = self.entries.get_mut(self.active) {
             entry.screen = first_key;
-            if let Some(screen) = screen_of(&first) {
-                entry.core.restore_screen(&screen);
-            }
+            prepare(&mut entry.core);
         }
-        let dims = self.spawn_active_shell(first.dir_to_open())?;
+        let dims = self.spawn_active_shell(dir)?;
         let mut opened = vec![self.active_id()];
         for tab in tabs {
             let screen = tab.screen.unwrap_or_else(|| self.allocate_screen());
-            let restored = screen_of(&tab);
-            let id = self.open_as(geom, window_focused, tab.dir_to_open(), screen, restored);
+            let (dir, prepare) = self.reopening(&tab, screens);
+            let id = self.open_as(geom, window_focused, dir, screen, prepare);
             if let Err(error) = &id {
                 eprintln!("bnkterm: could not reopen a tab: {error}");
             }
@@ -223,15 +249,54 @@ impl Tabs {
         Ok(dims)
     }
 
-    /// The tabs as they are saved: each shell's directory in order, the tab showing, and
-    /// with screens, the screen each tab's is saved as. None with no tab.
+    /// Where a saved tab's shell starts, and what its core is given before it does: the
+    /// screen it showed, given screens, and its command, when it has one, it starts where
+    /// the command does, and the tab keeps commands. A command whose directory is gone is
+    /// not offered. A command runs without asking only when a pattern matches it and it
+    /// starts where the tab's shell was: the report names its directory, and a forged one
+    /// could pick a directory whose config the program then reads. Both paths are compared
+    /// as saved, as /proc and the program resolved them, so a link is not followed.
+    fn reopening<'a>(
+        &self,
+        tab: &SavedTab<'a>,
+        screens: Option<&SavedScreens>,
+    ) -> (Option<&'a Path>, impl FnOnce(&mut TerminalCore) + use<'a>) {
+        let restored = tab.screen.and_then(|key| screens?.read(key));
+        let offer = tab
+            .command
+            .filter(|command| self.keep_commands && command.cwd().is_dir())
+            .zip(self.shell)
+            .map(|(command, shell)| {
+                let listed = self.unasked.iter().any(|p| p.matches(command.argv()));
+                (command, shell, listed && tab.dir == Some(command.cwd()))
+            });
+        let shell_dir = tab.dir;
+        let dir = match offer {
+            Some((command, ..)) => Some(command.cwd()),
+            None => tab.dir_to_open(),
+        };
+        let prepare = move |core: &mut TerminalCore| {
+            if let Some(restored) = &restored {
+                core.restore_screen(restored);
+            }
+            if let Some((command, shell, unasked)) = offer {
+                core.offer(command.to_command(), shell, unasked, shell_dir);
+            }
+        };
+        (dir, prepare)
+    }
+
+    /// The tabs as they are saved: each shell's directory in order, the tab showing, the
+    /// command each tab's program reported, and with screens, the screen each tab's is
+    /// saved as. None with no tab.
     pub(super) fn saved(&self, screens: bool) -> Option<SavedWindow> {
         let tabs: Vec<_> = self
             .entries
             .iter()
             .map(|entry| SavedTab {
                 screen: screens.then_some(entry.screen),
-                dir: entry.core.shell_dir(),
+                dir: entry.core.saved_dir(),
+                command: entry.core.saved_command(),
             })
             .collect();
         SavedWindow::encode(self.active, &tabs)
@@ -239,10 +304,12 @@ impl Tabs {
 
     /// What changed in the tabs as saved since the last call.
     pub(super) fn take_saved_changes(&mut self) -> SavedChanges {
-        SavedChanges {
-            screens: self.entries.iter().any(|e| e.core.has_unsaved_screen()),
-            ..std::mem::take(&mut self.saved_changes)
+        let mut changes = std::mem::take(&mut self.saved_changes);
+        for entry in &mut self.entries {
+            changes.tabs |= entry.core.take_offer_change();
+            changes.screens |= entry.core.has_unsaved_screen();
         }
+        changes
     }
 
     /// Hand save every screen output has changed since it was last saved: its key, and
@@ -305,26 +372,24 @@ impl Tabs {
         dir: Option<&Path>,
     ) -> Result<TabId> {
         let screen = self.allocate_screen();
-        self.open_as(geom, window_focused, dir, screen, None)
+        self.open_as(geom, window_focused, dir, screen, |_| {})
     }
 
-    /// Open, as the tab whose saved screen is screen, showing restored above its shell when
-    /// given.
+    /// Open, as the tab whose saved screen is screen, with its core given what prepare
+    /// gives it before its shell starts.
     fn open_as(
         &mut self,
         geom: TerminalGeometry,
         window_focused: bool,
         dir: Option<&Path>,
         screen: ScreenKey,
-        restored: Option<SavedScreen>,
+        prepare: impl FnOnce(&mut TerminalCore),
     ) -> Result<TabId> {
         let mut core = TerminalCore::new(false, geom);
         core.set_theme(Rc::clone(&self.theme));
         core.set_hostname(self.hostname.clone());
-        if let Some(restored) = &restored {
-            core.restore_screen(restored);
-        }
-        if let Err(error) = core.spawn_shell(&self.launch, dir) {
+        prepare(&mut core);
+        if let Err(error) = core.spawn_shell(&self.launch, dir, self.keep_commands) {
             if let Some(child) = core.into_child() {
                 self.reaping.push(child);
             }
@@ -643,7 +708,7 @@ impl Tabs {
         if let Some(end) = outcome.end {
             ended.push((self.entries[active].id, end));
         }
-        self.note_settle(active, outcome.bytes, outcome.more);
+        self.note_settle(active, outcome.bytes, outcome.more)?;
 
         // Background tabs share whatever the foreground left of the turn's budget.
         // Under a sustained foreground flood the active tab can consume it all, so
@@ -668,7 +733,7 @@ impl Tabs {
             } = self.entries[index].core.pump(remaining, deadline)?;
             remaining = remaining.saturating_sub(bytes);
             more |= tab_more;
-            self.note_settle(index, bytes, tab_more);
+            self.note_settle(index, bytes, tab_more)?;
             if let Some(end) = end {
                 ended.push((self.entries[index].id, end));
             }
@@ -686,7 +751,7 @@ impl Tabs {
                 eprintln!("bnkterm: tab PTY read failed: errno {errno}");
             }
             self.close(id, window_focused);
-            self.saved_changes.shell_ended = true;
+            self.saved_changes.ended = true;
         }
         self.sweep_zombies();
 
@@ -790,10 +855,11 @@ impl Tabs {
             .is_some_and(|entry| entry.core.holds_frame())
     }
 
-    /// Carry every timer to `now`: the visible tab's visual ones (blink, synchronized
-    /// hold, bell, scrollbar) and the notice, then each tab's settled resize. Hidden tabs
-    /// get only the resize: their bars are frozen where they were and their holds are
-    /// cleared on the turn that brings them back, before the next wait is computed.
+    /// Carry every timer to now: the visible tab's visual ones (blink, synchronized hold,
+    /// bell, scrollbar) and the notice, then each tab's settled resize and the check of a
+    /// command it waits to offer. Hidden tabs get only those two: their bars are frozen
+    /// where they were and their holds are cleared on the turn that brings them back,
+    /// before the next wait is computed.
     ///
     /// Pairs with [`Self::next_deadline`]. Keeping the two adjacent is the point: a
     /// deadline with no matching service clamps the event loop to 1 ms wakes.
@@ -806,6 +872,7 @@ impl Tabs {
         // so all of them owe their shell the debounced winsize (`TIOCSWINSZ`).
         for entry in &mut self.entries {
             entry.core.flush_winsize_if_due(now)?;
+            entry.core.check_offer_if_due(now)?;
         }
         Ok(())
     }
@@ -827,6 +894,10 @@ impl Tabs {
                 .iter()
                 .filter_map(|entry| entry.core.winsize_deadline())
                 .min(),
+            self.entries
+                .iter()
+                .filter_map(|entry| entry.core.offer_check_at())
+                .min(),
         ]
         .into_iter()
         .flatten()
@@ -840,10 +911,13 @@ impl Tabs {
         }
     }
 
-    /// Clear frame dirtiness after a successful present.
+    /// Clear frame dirtiness after a successful present, and note what the frame showed.
     pub(super) fn clear_dirty(&mut self) {
         if let Some(entry) = self.entries.get_mut(self.active) {
             entry.core.dirty = false;
+        }
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            entry.core.presented(index == self.active);
         }
         self.bar_dirty = false;
     }
@@ -918,19 +992,24 @@ impl Tabs {
     /// they are current the moment a second opens, while the bar work itself is
     /// skipped when there is nothing to draw. The shell's own directory is read here
     /// too, and a move is one more thing to save.
-    fn note_settle(&mut self, index: usize, bytes: usize, more: bool) {
+    fn note_settle(&mut self, index: usize, bytes: usize, more: bool) -> Result<()> {
         if bytes == 0 {
-            return;
+            return Ok(());
         }
-        self.entries[index].core.refresh_tty_mode();
+        let core = &mut self.entries[index].core;
+        core.refresh_tty_mode();
+        self.saved_changes.tabs |= core.read_resume_reports();
         if more {
-            return;
+            return Ok(());
         }
-        self.saved_changes.tabs |= self.entries[index].core.refresh_shell_dir();
-        if self.entries[index].core.refresh_process() && self.shows_bar() {
+        self.saved_changes.tabs |= core.refresh_shell_dir();
+        self.saved_changes.ended |= core.forget_ended_programs();
+        core.make_offer(Instant::now())?;
+        if core.refresh_process() && self.shows_bar() {
             self.bar_dirty = true;
             self.rebuild_bar();
         }
+        Ok(())
     }
 
     /// Lay the bar out again, or empty it while it is hidden: nothing paints or hit
@@ -1028,11 +1107,16 @@ impl Tabs {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
     use crate::app::message::{PointerEvent, Side};
     use crate::app::tabs::*;
+    use crate::app::terminal::Answer;
     use crate::input::{Key, KeyEvent, Mods};
     use crate::platform::geom::{Rect, Scale};
     use crate::platform::verdict::{Refusal, Verdict};
+    use crate::program_resume::Command;
     use crate::program_status::State;
     use crate::pty::{Launch, PollSet, Target};
     use crate::render::display::DrawCmd;
@@ -2050,16 +2134,18 @@ mod tests {
             TabBarConfig::default(),
             Rc::new(Theme::default()),
             Hostname::default(),
-            Launch::new(argv.map(|arg| arg.to_string()).collect(), Target::Local),
+            Launch::new(argv.map(|arg| arg.to_string()).collect(), Target::Local)
+                .with_env(crate::pty::terminal_env()),
             ShellStartupConfig::default(),
         )
     }
 
-    /// Pump tabs until done holds, for up to five seconds.
+    /// Pump tabs, and carry their timers, until done holds, for up to five seconds.
     fn pump_until(tabs: &mut Tabs, done: impl Fn(&Tabs) -> bool) -> bool {
         let stop = Instant::now() + Duration::from_secs(5);
         while Instant::now() < stop {
             let _ = tabs.pump_all(false);
+            let _ = tabs.service_due(Instant::now());
             if done(tabs) {
                 return true;
             }
@@ -2103,14 +2189,17 @@ mod tests {
             SavedTab {
                 screen: Some(screen_key(4)),
                 dir: Some(&a),
+                command: None,
             },
             SavedTab {
                 screen: None,
                 dir: Some(&b),
+                command: None,
             },
             SavedTab {
                 screen: Some(screen_key(2)),
                 dir: Some(&gone),
+                command: None,
             },
         ];
         saver.window(SavedWindow::encode(1, &tabs).expect("a window"));
@@ -2196,7 +2285,7 @@ mod tests {
         assert!(tabs_changed(&mut tabs), "moving a tab");
         assert!(!tabs.close(ids[0], false));
         let changes = tabs.take_saved_changes();
-        assert!(changes.tabs && !changes.shell_ended, "closing one");
+        assert!(changes.tabs && !changes.ended, "closing one");
     }
 
     #[test]
@@ -2247,8 +2336,556 @@ mod tests {
             "the first shell ends"
         );
         assert!(
-            tabs.take_saved_changes().shell_ended,
+            tabs.take_saved_changes().ended,
             "a tab closed by its shell ending is told apart from one the user closed"
+        );
+    }
+
+    /// A program that reports prog --resume "it's" in its directory, made with the
+    /// token in its environment, then waits for a line.
+    const REPORTER: &str = r#"
+argv=$(printf %s prog | base64 -w0),$(printf %s --resume | base64 -w0)
+argv=$argv,$(printf %s "it's" | base64 -w0)
+body="pid=$$:time=$(date +%s):argv=$argv:cwd=$(printf %s "$PWD" | base64 -w0)"
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | sha256sum | cut -d' ' -f1)
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+echo reported
+read -r _
+"#;
+
+    fn saved_argv(tabs: &Tabs) -> Option<Vec<String>> {
+        let saved = tabs.saved(false)?;
+        let command = saved.tabs().next()?.command?;
+        Some(command.argv().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn a_program_that_reports_how_to_start_it_again_is_saved_with_its_tab_until_it_ends() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-report");
+        let reporter = scratch.path().join("report.sh");
+        std::fs::write(&reporter, REPORTER).expect("written");
+        let script = r#"sh "$1"; echo ended; read -r _"#;
+        let mut tabs = tabs_running(80, script, &[reporter.to_str().expect("a UTF-8 path")]);
+        tabs.keep_commands(Some(Shell::Bash), Vec::new());
+        if tabs.spawn_active_shell(Some(scratch.path())).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        tabs.take_saved_changes();
+        let wanted = ["prog", "--resume", "it's"].map(str::to_string).to_vec();
+        assert!(
+            pump_until(&mut tabs, |tabs| saved_argv(tabs).as_ref() == Some(&wanted)),
+            "the report is kept: {:?}",
+            saved_argv(&tabs)
+        );
+        let saved = tabs.saved(false).expect("a tab");
+        let command = saved.tabs().next().and_then(|tab| tab.command);
+        assert_eq!(command.map(|command| command.cwd()), Some(scratch.path()));
+        assert!(
+            tabs.take_saved_changes().tabs,
+            "a report is a change to save"
+        );
+
+        tabs.active_mut().paste(b"\n".to_vec()).expect("typed");
+        assert!(
+            pump_until(&mut tabs, |tabs| saved_argv(tabs).is_none()),
+            "the command goes when its program ends"
+        );
+        let changes = tabs.take_saved_changes();
+        assert!(changes.ended, "and is held back as a shell ending is");
+    }
+
+    #[test]
+    fn a_tab_that_keeps_no_commands_gives_its_shell_no_token() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-no-token");
+        let reporter = scratch.path().join("report.sh");
+        std::fs::write(&reporter, REPORTER).expect("written");
+        let script = r#"echo "token ${OSC7577_TOKEN-unset}"; sh "$1""#;
+        // Commands kept for no shell, as for a $SHELL with no integration, are kept for
+        // none: one could only be offered written for a shell.
+        for keep_for_no_shell in [false, true] {
+            let mut tabs = tabs_running(80, script, &[reporter.to_str().expect("a UTF-8 path")]);
+            if keep_for_no_shell {
+                tabs.keep_commands(None, Vec::new());
+            }
+            if tabs.spawn_active_shell(None).is_err() {
+                eprintln!("fork/exec unavailable; skipping");
+                return;
+            }
+            assert!(
+                pump_until(&mut tabs, |tabs| tabs
+                    .active()
+                    .row_string(1)
+                    .starts_with("reported")),
+                "the program ran"
+            );
+            assert_eq!(tabs.active().row_string(0).trim_end(), "token unset");
+            assert_eq!(saved_argv(&tabs), None);
+        }
+    }
+
+    #[test]
+    fn a_reopened_tab_asks_once_its_line_editor_reads_and_e_types_the_command_in() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-offer");
+        // The directories as /proc names them, so the shells' first settles find them
+        // where they started and nothing but the offer is a change to save.
+        let root = scratch.path().canonicalize().expect("a directory");
+        let names = ["raw", "cooked", "job", "rc", "shell"];
+        let [raw, cooked, job, rc, shell_dir] = names.map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).expect("a directory");
+            dir
+        });
+        let path = |dir: &Path| dir.to_str().expect("a UTF-8 path").to_string();
+        let args = ["prog", "--resume", "it's"].map(str::to_string);
+        let command = |dir: &Path| Command::new(&path(dir), &args).expect("a command");
+        let commands = [
+            command(&raw),
+            command(&cooked),
+            command(&job),
+            command(&rc),
+            command(&root.join("gone")),
+        ];
+        let tabs: Vec<_> = commands
+            .iter()
+            .map(|command| SavedTab {
+                screen: None,
+                dir: Some(&shell_dir),
+                command: Some(command.view()),
+            })
+            .collect();
+        let saved = SavedWindow::encode(0, &tabs).expect("a window");
+
+        // A shell in the raw directory reads the way a line editor does, out of canonical
+        // mode and showing what it reads itself; the cooked ones stay in canonical mode,
+        // as a shell whose editor has not started yet. The one in the job directory starts
+        // a job that reads like a line editor at a prompt of its own, as ssh to a host
+        // with a marked prompt does; the one in rc starts the same program without job
+        // control, as a startup file does, so it shares the shell's process group.
+        let script = r#"pwd -P
+nested='stty -icanon -echo; printf "\033]133;A\007\$ "; exec cat'
+case $PWD in
+*/raw) stty -icanon -echo ;;
+*/job) set -m; sh -c "$nested"; exit ;;
+*/rc) sh -c "$nested"; exit ;;
+esac
+printf '\033]133;A\007$ '
+exec cat"#;
+        let mut tabs = tabs_running(80, script, &[]);
+        tabs.keep_commands(Some(Shell::Bash), Vec::new());
+        if tabs.reopen(&saved, None, geom(80, 10), false).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let saved_args = |tabs: &Tabs| -> Vec<Option<Vec<String>>> {
+            tabs.saved(false)
+                .expect("tabs")
+                .tabs()
+                .map(|tab| Some(tab.command?.argv().map(str::to_string).collect()))
+                .collect()
+        };
+        let some = || Some(args.to_vec());
+        assert_eq!(
+            saved_args(&tabs),
+            [some(), some(), some(), some(), None],
+            "a command waiting for an answer is saved with its tab, and one whose \
+             directory is gone is not offered"
+        );
+        tabs.take_saved_changes();
+
+        let rows = |tabs: &Tabs| {
+            tabs.entries
+                .iter()
+                .map(|entry| {
+                    let row = |n| entry.core.row_string(n).trim_end().to_string();
+                    [row(0), row(1)]
+                })
+                .collect::<Vec<_>>()
+        };
+        let asked = |tabs: &Tabs| {
+            tabs.entries
+                .iter()
+                .map(|entry| entry.core.asked_command().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let shown = Some(r"prog --resume 'it'\''s'".to_string());
+        let prompts = [
+            [path(&raw), "$".to_string()],
+            [path(&cooked), "$".to_string()],
+            [path(&job), "$".to_string()],
+            [path(&rc), "$".to_string()],
+            [path(&shell_dir), "$".to_string()],
+        ];
+        assert!(
+            pump_until(&mut tabs, |tabs| rows(tabs) == prompts
+                && asked(tabs) == [shown.clone(), None, None, None, None]),
+            "each shell starts where its command does, the panel asks once the shell's \
+             own line editor reads, and nothing is typed in while it does: {:?} {:?}",
+            rows(&tabs),
+            asked(&tabs)
+        );
+        assert!(
+            !tabs.take_saved_changes().tabs,
+            "asking changes nothing saved"
+        );
+
+        tabs.entries[0].core.presented(true);
+        tabs.entries[0]
+            .core
+            .answer_offer(Answer::Edit)
+            .expect("typed in");
+        let mut typed = prompts.clone();
+        typed[0][1] = r"$ command env -- 'prog' '--resume' 'it'\''s'".to_string();
+        assert!(
+            pump_until(&mut tabs, |tabs| rows(tabs) == typed),
+            "e types the command in, and runs nothing: {:?}",
+            rows(&tabs)
+        );
+        assert_eq!(
+            asked(&tabs),
+            [None, None, None, None, None],
+            "the panel goes"
+        );
+        assert_eq!(
+            saved_args(&tabs),
+            [None, some(), some(), some(), None],
+            "a command is offered once, and one not yet offered stays saved"
+        );
+        assert!(
+            tabs.take_saved_changes().tabs,
+            "answering changes what the tab is saved with"
+        );
+
+        tabs.entries[1]
+            .core
+            .key(Key::plain('l'), Mods::NONE, KeyEvent::Press)
+            .expect("typed");
+        assert_eq!(
+            saved_args(&tabs),
+            [None, None, some(), some(), None],
+            "typing before the shell reads drops the offer, which would join the text"
+        );
+        assert!(tabs.take_saved_changes().tabs);
+    }
+
+    #[test]
+    fn a_command_on_the_list_runs_at_once_and_one_off_it_waits_for_enter() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-unasked");
+        let root = scratch.path().canonicalize().expect("a directory");
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).expect("a directory");
+        let prog = bin.join("prog");
+        std::fs::write(&prog, "#!/bin/sh\necho \"ran $*\"\n").expect("written");
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let dir = root.to_str().expect("a UTF-8 path");
+        let command = |args: &[&str]| {
+            let argv: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            Command::new(dir, &argv).expect("a command")
+        };
+        let commands = [
+            command(&["prog", "--resume", "abc"]),
+            command(&["prog", "--resume", "abc", "--config", "x"]),
+            command(&["prog", "--resume", "abc", "--config", "x"]),
+            command(&["prog", "--resume", "abc"]),
+        ];
+        // The last tab's shell was elsewhere when the program reported this directory.
+        let dirs = [&root, &root, &root, &bin];
+        let tabs: Vec<_> = commands
+            .iter()
+            .zip(dirs)
+            .map(|(command, dir)| SavedTab {
+                screen: None,
+                dir: Some(dir),
+                command: Some(command.view()),
+            })
+            .collect();
+        let saved = SavedWindow::encode(0, &tabs).expect("a window");
+
+        // A shell that runs the one line it reads, with the fake prog first on PATH.
+        let script = r#"PATH="$1:$PATH"
+stty -icanon -echo
+printf '\033]133;A\007$ '
+IFS= read -r line
+eval "$line"
+read -r _"#;
+        let mut tabs = tabs_running(80, script, &[bin.to_str().expect("a UTF-8 path")]);
+        let pattern = CommandPattern::parse("prog --resume *").expect("a pattern");
+        tabs.keep_commands(Some(Shell::Bash), vec![pattern]);
+        if tabs.reopen(&saved, None, geom(80, 10), false).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let rows = |tabs: &Tabs| {
+            tabs.entries
+                .iter()
+                .map(|entry| entry.core.row_string(0).trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        let asking = |tabs: &Tabs| {
+            tabs.entries
+                .iter()
+                .map(|entry| entry.core.asked_command().is_some())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            pump_until(&mut tabs, |tabs| rows(tabs)[0] == "$ ran --resume abc"
+                && asking(tabs) == [false, true, true, true]),
+            "the command the pattern matches runs unasked where its shell was, and one \
+             with an argument more, or in another directory, waits: {:?} {:?}",
+            rows(&tabs),
+            asking(&tabs)
+        );
+        tabs.take_saved_changes();
+
+        for entry in &mut tabs.entries {
+            entry.core.presented(true);
+        }
+        tabs.entries[1].core.answer_offer(Answer::Run).expect("run");
+        tabs.entries[2]
+            .core
+            .answer_offer(Answer::Dismiss)
+            .expect("dropped");
+        assert!(
+            pump_until(&mut tabs, |tabs| rows(tabs)[1]
+                == "$ ran --resume abc --config x"),
+            "enter runs it: {:?}",
+            rows(&tabs)
+        );
+        assert_eq!(rows(&tabs)[2], "$", "escape runs nothing");
+        let saved_commands = tabs.saved(false).expect("tabs");
+        let offered: Vec<_> = saved_commands
+            .tabs()
+            .map(|tab| tab.command.is_some())
+            .collect();
+        assert_eq!(
+            offered,
+            [false, false, false, true],
+            "every answered offer is gone, and none is offered again"
+        );
+        assert_eq!(
+            saved_commands.tabs().nth(3).and_then(|tab| tab.dir),
+            Some(bin.as_path()),
+            "the tab still waiting is saved where its shell was, not where the report \
+             started its new one, so the next start asks again"
+        );
+        assert!(tabs.take_saved_changes().tabs);
+    }
+
+    #[test]
+    fn enter_at_a_panel_that_cuts_the_command_types_it_in_and_runs_nothing() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-cut");
+        let dir = scratch.path().to_str().expect("a UTF-8 path");
+        let command = |args: &[&str]| {
+            let argv: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            Command::new(dir, &argv).expect("a command")
+        };
+        let long = "x".repeat(250);
+        let commands = [
+            command(&["prog", "--resume", "abc"]),
+            command(&["prog", "--resume", "abc", "--note", &long]),
+        ];
+        let tabs: Vec<_> = commands
+            .iter()
+            .map(|command| SavedTab {
+                screen: None,
+                dir: None,
+                command: Some(command.view()),
+            })
+            .collect();
+        let saved = SavedWindow::encode(0, &tabs).expect("a window");
+        // A line editor that shows every byte it reads, a carriage return as ^M.
+        let script = r#"stty -icanon -echo -icrnl
+printf '\033]133;A\007$ '
+exec cat -v"#;
+        let mut tabs = tabs_running(80, script, &[]);
+        tabs.keep_commands(Some(Shell::Bash), Vec::new());
+        if tabs.reopen(&saved, None, geom(80, 10), false).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let asking = |tabs: &Tabs| {
+            tabs.entries
+                .iter()
+                .all(|e| e.core.asked_command().is_some())
+        };
+        assert!(pump_until(&mut tabs, asking), "both panels ask");
+        for entry in &mut tabs.entries {
+            entry.core.presented(true);
+            entry.core.answer_offer(Answer::Run).expect("answered");
+            // A key after the answer, so what the answer sent shows before it.
+            let z = Key::plain('Z');
+            entry
+                .core
+                .key(z, Mods::NONE, KeyEvent::Press)
+                .expect("typed");
+        }
+        let screen = |entry: &TabEntry| {
+            (0..10)
+                .map(|row| entry.core.row_string(row))
+                .collect::<String>()
+        };
+        assert!(
+            pump_until(&mut tabs, |tabs| tabs
+                .entries
+                .iter()
+                .all(|e| screen(e).contains('Z'))),
+            "both shells read the answer"
+        );
+        assert!(
+            screen(&tabs.entries[0]).contains("'abc'^MZ"),
+            "a command the panel shows whole runs: {:?}",
+            screen(&tabs.entries[0])
+        );
+        let cut = screen(&tabs.entries[1]);
+        assert!(
+            cut.contains("xxx'Z") && !cut.contains("^M"),
+            "one it cuts is typed in, and nothing presses Enter: {cut:?}"
+        );
+    }
+
+    /// Tabs reopened in a scratch directory with prog --resume abc to run without
+    /// asking, whose shells run script with a fifo as $1, and the fifo. None where no
+    /// child can be started.
+    fn reopened_unasked(
+        scratch: &crate::testutil::ScratchDir,
+        script: &str,
+        unasked: &str,
+    ) -> Option<(Tabs, PathBuf)> {
+        let root = scratch.path().canonicalize().expect("a directory");
+        let fifo = root.join("go");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        let dir = root.to_str().expect("a UTF-8 path");
+        let argv = ["prog", "--resume", "abc"].map(str::to_string);
+        let command = Command::new(dir, &argv).expect("a command");
+        let tab = SavedTab {
+            screen: None,
+            dir: Some(&root),
+            command: Some(command.view()),
+        };
+        let saved = SavedWindow::encode(0, &[tab]).expect("a window");
+        let mut tabs = tabs_running(80, script, &[fifo.to_str().expect("a UTF-8 path")]);
+        let pattern = CommandPattern::parse(unasked).expect("a pattern");
+        tabs.keep_commands(Some(Shell::Bash), vec![pattern]);
+        if tabs.reopen(&saved, None, geom(80, 10), false).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return None;
+        }
+        Some((tabs, fifo))
+    }
+
+    #[test]
+    fn a_command_run_without_asking_waits_for_the_shell_to_ask_for_bracketed_paste() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-bracketed");
+        // A shell whose prompt is slow to expand: it marks the prompt, takes a while
+        // before its line editor takes the terminal and prints it, then asks for
+        // bracketed paste in a write of its own, each step once the test says so, and
+        // shows the line it reads with its escapes made visible.
+        let script = r#"printf '\033]133;A\007'
+read -r _ < "$1"
+stty -icanon -echo
+printf '$ '
+read -r _ < "$1"
+printf '\033[?2004h'
+IFS= read -r line
+printf '%s\n' "$line" | cat -v
+read -r _"#;
+        let Some((mut tabs, fifo)) = reopened_unasked(&scratch, script, "prog --resume *") else {
+            return;
+        };
+        let expanded = Instant::now() + Duration::from_millis(300);
+        pump_until(&mut tabs, |_| Instant::now() >= expanded);
+        std::fs::write(&fifo, "go\n").expect("the shell is told to go on");
+        let prompted = |tabs: &Tabs| tabs.active().row_string(0).trim_end() == "$";
+        assert!(pump_until(&mut tabs, prompted), "the prompt shows");
+        std::fs::write(&fifo, "go\n").expect("the shell is told to go on");
+        let line = "$ ^[[200~command env -- 'prog' '--resume' 'abc'^[[201~";
+        let row = |tabs: &Tabs| tabs.active().row_string(0).trim_end().to_string();
+        assert!(
+            pump_until(&mut tabs, |tabs| row(tabs) == line),
+            "the command is pasted bracketed, so no key binding reads it: {:?}",
+            row(&tabs)
+        );
+    }
+
+    #[test]
+    fn a_shell_whose_line_editor_takes_the_terminal_silently_is_still_offered_the_command() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-silent");
+        // The prompt is marked and printed in canonical mode, and the line editor then
+        // takes the terminal without printing anything more.
+        let script = r#"printf '\033]133;A\007$ '
+read -r _ < "$1"
+stty -icanon -echo
+IFS= read -r line
+printf 'read %s' "$line"
+read -r _"#;
+        let Some((mut tabs, fifo)) = reopened_unasked(&scratch, script, "htop") else {
+            return;
+        };
+        let prompted = |tabs: &Tabs| tabs.active().row_string(0).trim_end() == "$";
+        assert!(pump_until(&mut tabs, prompted), "the prompt shows");
+        assert_eq!(tabs.active().asked_command(), None, "no editor reads yet");
+        std::fs::write(&fifo, "go\n").expect("the shell is told to go on");
+        assert!(
+            pump_until(&mut tabs, |tabs| tabs.active().asked_command().is_some()),
+            "the panel asks once the editor reads, though nothing more was printed"
+        );
+    }
+
+    #[test]
+    fn the_panel_goes_when_the_shell_leaves_its_prompt_and_stays_down_at_another() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-leaves");
+        // A shell that starts a program at its prompt with no key pressed, as a timer or
+        // a hook can, and the program marks a prompt of its own, as ssh to a host with
+        // integration does. The exit after it keeps sh from running the program in its
+        // own place.
+        let script = r#"stty -icanon -echo
+printf '\033]133;A\007$ '
+read -r _ < "$1"
+printf '\033]133;C\007'
+sh -c 'printf "\033]133;A\007\$ "; read -r _'
+exit"#;
+        let Some((mut tabs, fifo)) = reopened_unasked(&scratch, script, "htop") else {
+            return;
+        };
+        let asking = |tabs: &Tabs| tabs.active().asked_command().is_some();
+        assert!(pump_until(&mut tabs, asking), "the panel asks");
+        std::fs::write(&fifo, "go\n").expect("the shell is told to go on");
+        let row = |tabs: &Tabs| tabs.active().row_string(0).trim_end().to_string();
+        assert!(
+            pump_until(&mut tabs, |tabs| row(tabs) == "$ $" && !asking(tabs)),
+            "a key would reach the program, so no panel stands at its prompt: {:?}",
+            row(&tabs)
+        );
+    }
+
+    #[test]
+    fn the_panel_goes_when_a_program_takes_the_alternate_screen_at_the_prompt() {
+        let scratch = crate::testutil::ScratchDir::new("tabs-alt");
+        // A hook at the prompt that opens a full-screen view without marking a command.
+        let script = r#"stty -icanon -echo
+printf '\033]133;A\007$ '
+read -r _ < "$1"
+printf '\033[?1049h'
+read -r _"#;
+        let Some((mut tabs, fifo)) = reopened_unasked(&scratch, script, "htop") else {
+            return;
+        };
+        let asking = |tabs: &Tabs| tabs.active().asked_command().is_some();
+        assert!(pump_until(&mut tabs, asking), "the panel asks");
+        std::fs::write(&fifo, "go\n").expect("the shell is told to go on");
+        assert!(
+            pump_until(&mut tabs, |tabs| tabs
+                .active()
+                .row_string(0)
+                .trim()
+                .is_empty()
+                && !asking(tabs)),
+            "no panel over the full-screen view"
         );
     }
 }

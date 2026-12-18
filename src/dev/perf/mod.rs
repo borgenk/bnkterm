@@ -132,6 +132,7 @@ fn plain_frame<'a>(
         selection: None,
         hover: None,
         preview: None,
+        offer: None,
         scale: Scale::ONE,
         scrollbar: &HIDDEN_SCROLLBAR,
     }

@@ -1,6 +1,6 @@
-//! SHA-256 (FIPS 180-4), used by [`crate::dev::capture`] to write a `CHECKSUMS`
-//! provenance line beside a recorded fixture, and by the stream tests to pin the perf
-//! corpora. The NIST test vectors at the bottom pin it against the standard.
+//! SHA-256 (FIPS 180-4). The terminal checks a program resume report's mac with it, and
+//! the dev tools write fixture checksums and pin the perf corpora. The NIST test vectors
+//! at the bottom pin it against the standard.
 
 /// Round constants: the first 32 bits of the fractional parts of the cube roots of
 /// the first 64 primes (FIPS 180-4 §4.2.2).
@@ -22,8 +22,8 @@ const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// The lowercase-hex SHA-256 digest of `data`.
-pub fn hex(data: &[u8]) -> String {
+/// The lowercase-hex SHA-256 digest of data.
+pub(crate) fn hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(64);
     for byte in digest(data) {
@@ -32,11 +32,11 @@ pub fn hex(data: &[u8]) -> String {
     out
 }
 
-/// The 32-byte SHA-256 digest of `data`.
-fn digest(data: &[u8]) -> [u8; 32] {
+/// The 32-byte SHA-256 digest of data.
+pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
     // Pad: a 1 bit (0x80), then zeros, then the 64-bit big-endian message length in
-    // bits, so the total is a multiple of 64 bytes. Inputs here are small (fixture
-    // bytes), so the one owned copy is not worth avoiding.
+    // bits, so the total is a multiple of 64 bytes. Inputs are small (a report, a
+    // fixture), so the one owned copy is not worth avoiding.
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
     msg.push(0x80);
@@ -52,23 +52,25 @@ fn digest(data: &[u8]) -> [u8; 32] {
             *word = u32::from_be_bytes(*quad);
         }
         for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+            let at = |back: usize| w.get(i - back).copied().unwrap_or(0);
+            let (w15, w2) = (at(15), at(2));
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            let next = at(16).wrapping_add(s0).wrapping_add(at(7)).wrapping_add(s1);
+            if let Some(word) = w.get_mut(i) {
+                *word = next;
+            }
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        for (&k, &word) in K.iter().zip(&w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k)
+                .wrapping_add(word);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -87,15 +89,15 @@ fn digest(data: &[u8]) -> [u8; 32] {
     }
 
     let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    for (quad, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *quad = word.to_be_bytes();
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::dev::sha256::*;
+    use crate::platform::sha256::*;
 
     #[test]
     fn matches_the_nist_vectors() {

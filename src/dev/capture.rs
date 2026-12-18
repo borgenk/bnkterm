@@ -18,8 +18,8 @@
 //! Interactive programs need keystrokes to render anything; drive them with `-c`/`-e`
 //! flags, or capture a non-interactive render instead.
 
-use crate::dev::sha256;
 use crate::error::{Error, Result};
+use crate::platform::sha256;
 use crate::pty::{EnvVar, Launch, PollSet, Pty, ReadOutcome, Target};
 use std::path::Path;
 

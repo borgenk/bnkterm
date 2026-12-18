@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::color::{Rgb, parse_x11_color};
 use crate::config::{Config, FONT_SIZE_RANGE, TAB_BAR_HEIGHT_RANGE, TabBarPosition};
+use crate::program_resume::CommandPattern;
 use crate::pty::PROGRAM_NAME_MAX;
 
 /// A config line the loader could not use.
@@ -235,6 +236,11 @@ fn apply(
 
         "restore_tabs" => config.restore_tabs = on_or_off(field, value)?,
         "restore_scrollback" => config.restore_scrollback = on_or_off(field, value)?,
+        "resume_without_asking" => {
+            let pattern = CommandPattern::parse(value)
+                .ok_or_else(|| format!("{value:?} does not start with a program name"))?;
+            config.resume_without_asking.push(pattern);
+        }
 
         _ => match field.strip_prefix("color") {
             Some(rest) => {
@@ -412,6 +418,23 @@ mod tests {
             "a value it cannot read leaves the default"
         );
         assert_eq!(problems.len(), 1, "and is reported");
+    }
+
+    #[test]
+    fn each_resume_without_asking_line_adds_a_pattern() {
+        assert!(clean("").resume_without_asking.is_empty());
+        let config = clean("resume_without_asking prog --resume *\nresume_without_asking htop");
+        let patterns: Vec<_> = ["prog --resume *", "htop"]
+            .map(|text| CommandPattern::parse(text).expect("a pattern"))
+            .into();
+        assert_eq!(config.resume_without_asking, patterns);
+        let (config, problems) = parse("resume_without_asking * --resume *");
+        assert!(config.resume_without_asking.is_empty());
+        assert_eq!(
+            problems.len(),
+            1,
+            "a pattern that names no program is reported"
+        );
     }
 
     #[test]

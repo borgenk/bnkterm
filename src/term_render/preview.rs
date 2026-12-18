@@ -79,7 +79,7 @@ impl Painter<'_> {
 /// whether it had to be cut; all of it when it fits whole. Measured the way
 /// [`width::text_cells`] measures, so the cut lands where the drawn text would overflow,
 /// and read only until it overflows, however long the text.
-fn fit_cells(text: &str, cols: usize) -> (&str, bool) {
+pub(super) fn fit_cells(text: &str, cols: usize) -> (&str, bool) {
     let mut used = 0;
     let mut cut = 0;
     for (at, cluster) in grapheme::graphemes(text) {

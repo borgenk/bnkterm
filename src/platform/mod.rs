@@ -1,19 +1,18 @@
-//! The platform layer: the platform-specific parts — talking to the compositor,
-//! the input and font stacks, and the syscalls underneath.
+//! The platform layer: the platform-specific parts, talking to the compositor, the input
+//! and font stacks, and the syscalls underneath.
 //!
-//! - **Wayland**: the wire codec (`wire`), the connection (`conn`), the
-//!   hand-transcribed protocol constants (`protocol`), and dmabuf feedback
-//!   (`dmabuf`).
-//! - **Input**: keyboard translation via libxkbcommon (`xkb`).
-//! - **Font**: FreeType rasterization (`freetype`), the colour-emoji face
-//!   (`emoji`), HarfBuzz shaping/measurement (`shape`), UAX #29 grapheme
-//!   segmentation (`grapheme`), system font discovery for the characters our own
-//!   font list has no answer for (`fontconfig`), and ARGB pixel math (`pixel`).
-//! - **Foundation**: the syscall FFI surface (`ffi`), the minimal error type
-//!   (`error`), branchless byte scanning (`bytes`), scroll math (`scroll`), and
-//!   finding a URL in text (`link`), reading its host (`host`), a `file:` path
-//!   (`file_url`) and `mailto:` fields (`mailto`), judging whether it may open
-//!   (`verdict`), and opening it in the browser (`browser`).
+//! - Wayland: the wire codec (wire), the connection (conn), the protocol constants
+//!   (protocol), and dmabuf feedback (dmabuf).
+//! - Input: keyboard translation via libxkbcommon (xkb).
+//! - Font: FreeType rasterization (freetype), the color emoji face (emoji), HarfBuzz
+//!   shaping and measurement (shape), UAX #29 grapheme segmentation (grapheme), system
+//!   font discovery for the characters the font list has no answer for (fontconfig), and
+//!   ARGB pixel math (pixel).
+//! - Foundation: the syscall FFI surface (ffi), the minimal error type (error), branchless
+//!   byte scanning (bytes), SHA-256 (sha256), scroll math (scroll), and finding a URL in
+//!   text (link), reading its host (host), a file: path (file_url) and mailto: fields
+//!   (mailto), judging whether it may open (verdict), and opening it in the browser
+//!   (browser).
 
 pub(crate) mod browser;
 pub(crate) mod bytes;
@@ -33,6 +32,7 @@ pub(crate) mod mailto;
 pub(crate) mod pixel;
 pub(crate) mod protocol;
 pub(crate) mod scroll;
+pub(crate) mod sha256;
 pub(crate) mod shape;
 pub(crate) mod verdict;
 pub(crate) mod wire;

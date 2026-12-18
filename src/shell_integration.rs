@@ -92,7 +92,7 @@ const OPT_OUT_VAR: &str = "BNKTERM_SHELL_INTEGRATION";
 /// only axis on which these differ from the terminal's point of view: what the child is
 /// told, and whether it is told through the environment or through an argument.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Shell {
+pub enum Shell {
     Zsh,
     Bash,
     Fish,
@@ -109,7 +109,7 @@ impl Shell {
     /// `/bin/zsh` and a bare `zsh` all match. `None` for a shell with no integration
     /// (ksh, nushell, a login shell that is not a shell at all), which is a no-op and not
     /// an error.
-    fn named(shell: Option<&OsStr>) -> Option<Self> {
+    pub fn named(shell: Option<&OsStr>) -> Option<Self> {
         match shell
             .map(std::path::Path::new)
             .and_then(std::path::Path::file_name)
@@ -120,6 +120,31 @@ impl Shell {
             "fish" => Some(Self::Fish),
             _ => None,
         }
+    }
+
+    /// A line this shell reads as argv run as a program: env starts it, so no builtin,
+    /// function or alias of its name runs in its place, and every word is single-quoted,
+    /// so no alias, abbreviation, glob or expansion reaches it (zsh expands a global alias
+    /// anywhere on the line). For arguments with no control character, which a line
+    /// cannot hold, and a program whose name holds no equals sign, which env would take
+    /// for a variable.
+    pub fn command_line<'a>(self, argv: impl IntoIterator<Item = &'a str>) -> String {
+        let mut line = String::from("command env --");
+        for word in argv {
+            line.push_str(" '");
+            for c in word.chars() {
+                match (self, c) {
+                    (Self::Zsh | Self::Bash, '\'') => line.push_str("'\\''"),
+                    (Self::Fish, '\'' | '\\') => {
+                        line.push('\\');
+                        line.push(c);
+                    }
+                    _ => line.push(c),
+                }
+            }
+            line.push('\'');
+        }
+        line
     }
 
     /// Write this shell's shims into the already-created private `dir`, answering with what
@@ -265,9 +290,9 @@ fn create_integration_dir(bases: &[PathBuf]) -> std::io::Result<PathBuf> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("no usable base directory")))
 }
 
-/// 128 bits from the kernel CSPRNG, hex-encoded, for an unpredictable directory name. Read
-/// straight from `/dev/urandom` (bnkterm is Linux-only) rather than pulling in a crate.
-fn random_token() -> std::io::Result<String> {
+/// 128 bits from the kernel's random source as 32 hex digits, for a name or a secret no
+/// other process can guess.
+pub(crate) fn random_token() -> std::io::Result<String> {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -1056,5 +1081,109 @@ mod tests {
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"pre-existing");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Arguments a shell would otherwise split, expand, glob, alias or run.
+    const AWKWARD: [&str; 27] = [
+        "plain",
+        "it's",
+        "a b",
+        "$(echo hi)",
+        "`id`",
+        "*",
+        "~",
+        "~/x",
+        "a\\b",
+        "\\'",
+        "",
+        "{a,b}",
+        "!!",
+        "#c",
+        "--flag=v",
+        "=ls",
+        "blåbær",
+        "x;y",
+        "a&b",
+        "$HOME",
+        "'",
+        "\"",
+        "%self",
+        "^x",
+        "G",
+        "...",
+        "NUL",
+    ];
+
+    /// What each installed shell does with the line it is given for argv, sourced from a
+    /// file after what a user's own startup might define: global aliases in zsh, which
+    /// apply anywhere on a line.
+    fn run_in_shells(argv: &[&str]) -> Vec<(&'static str, std::process::Output)> {
+        let scratch = crate::testutil::ScratchDir::new("command-line");
+        let zsh_aliases = "alias -g G='| tr a-z A-Z' ...=../.. NUL='>/dev/null 2>&1'";
+        let mut ran = Vec::new();
+        for (shell, program, flags, setup) in [
+            (
+                Shell::Zsh,
+                "zsh",
+                &["-f", "-o", "extendedglob", "-o", "rcquotes", "-c"][..],
+                zsh_aliases,
+            ),
+            (
+                Shell::Bash,
+                "bash",
+                &["--norc", "--noprofile", "-O", "extglob", "-c"],
+                "",
+            ),
+            (Shell::Fish, "fish", &["--no-config", "-c"], ""),
+        ] {
+            let file = scratch.path().join(program);
+            std::fs::write(&file, shell.command_line(argv.iter().copied())).expect("written");
+            let script = format!("{setup}\nsource '{}'", file.display());
+            let Ok(out) = std::process::Command::new(program)
+                .args(flags)
+                .arg(&script)
+                .env("HOME", "/home/user")
+                .output()
+            else {
+                continue; // not installed
+            };
+            ran.push((program, out));
+        }
+        assert!(!ran.is_empty(), "no shell to read the line");
+        ran
+    }
+
+    #[test]
+    fn a_command_line_reads_back_as_its_arguments_in_each_shell() {
+        let argv: Vec<&str> = ["printf", "%s\\n"].into_iter().chain(AWKWARD).collect();
+        for (program, out) in run_in_shells(&argv) {
+            assert!(out.status.success(), "{program}: {out:?}");
+            let printed = String::from_utf8(out.stdout).expect("utf-8");
+            assert_eq!(printed.lines().collect::<Vec<_>>(), AWKWARD, "{program}");
+        }
+    }
+
+    #[test]
+    fn a_command_line_starts_a_program_and_never_a_builtin() {
+        for (program, out) in run_in_shells(&["eval", "echo RAN"]) {
+            let printed = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !out.status.success() && !printed.contains("RAN"),
+                "{program} ran a builtin: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_line_quotes_every_word() {
+        let argv = ["prog", "--resume", "0f3e-9a", "it's", "a\\b"];
+        assert_eq!(
+            Shell::Zsh.command_line(argv),
+            r"command env -- 'prog' '--resume' '0f3e-9a' 'it'\''s' 'a\b'"
+        );
+        assert_eq!(
+            Shell::Fish.command_line(argv),
+            r"command env -- 'prog' '--resume' '0f3e-9a' 'it\'s' 'a\\b'"
+        );
     }
 }

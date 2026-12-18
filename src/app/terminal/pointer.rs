@@ -1083,7 +1083,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut core = core_showing("");
         let launch = Launch::new(vec!["/bin/cat".to_string()], Target::FlatpakHost);
-        if core.spawn_shell(&launch, None).is_err() {
+        if core.spawn_shell(&launch, None, false).is_err() {
             eprintln!("pty spawn unavailable in this environment; skipping");
             return;
         }

@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::gather::Gatherer;
 use crate::grid::ClipboardTarget;
 use crate::input;
+use crate::program_resume::{TOKEN_VAR, Token};
 use crate::pty::{Launch, Pty, Target, ZombieChild};
 
 /// How many bytes may sit queued for a child that is not reading.
@@ -48,22 +49,32 @@ const BELL_FLASH: Duration = Duration::from_millis(120);
 impl TerminalCore {
     /// Spawn the shell on a PTY sized to the current grid, returning the grid it
     /// was sized to (for the startup log), started as launch says, in dir when one is
-    /// given. Only the live path calls this; demo mode never spawns a child. A gather
-    /// thread is started on a duplicate of the master
-    /// fd to drain the child's output; if it cannot start (no eventfd or thread,
-    /// which on Linux means the process is already out of descriptors or threads),
-    /// shell startup fails cleanly rather than limping on.
+    /// given, and with a token of its own when the tab keeps commands. Only the live path
+    /// calls this; demo mode never spawns a child. A gather thread is started on a
+    /// duplicate of the master fd to drain the child's output; if it cannot start (no
+    /// eventfd or thread, which on Linux means the process is already out of descriptors
+    /// or threads), shell startup fails cleanly.
     pub(in crate::app) fn spawn_shell(
         &mut self,
         launch: &Launch,
         dir: Option<&Path>,
+        keep_commands: bool,
     ) -> Result<(usize, usize)> {
         let (cols, rows) = self.screen.dimensions();
+        // A report's owner is checked in /proc, which sees no shell on the Flatpak host.
+        let token = (keep_commands && launch.target() == Target::Local)
+            .then(Token::generate)
+            .and_then(std::io::Result::ok);
+        let with_token = token
+            .as_ref()
+            .map(|token| launch.with_var(TOKEN_VAR, token.as_str()));
+        let launch = with_token.as_ref().unwrap_or(launch);
         let pty = match dir {
             Some(dir) => Pty::spawn_in(cols, rows, launch, dir)?,
             None => Pty::spawn(cols, rows, launch)?,
         };
         let dims = self.spawn_pty(pty)?;
+        self.resume_token = token;
         // The child may not have moved into dir yet, so /proc can still show this
         // process's directory, for the label as for the tab's place. The first settle
         // reads the shell's own.
@@ -178,19 +189,21 @@ impl TerminalCore {
         if self.key_buf.is_empty() {
             return Ok(false);
         }
-        // Typing ends the selection. Gated on the encoder having produced
-        // something, so a key the child will never hear about leaves it alone,
+        // Typing ends the selection, and drops the command a reopened tab offers, which
+        // typed in after it would join the user's text. Gated on the encoder having produced
+        // something, so a key the child will never hear about leaves both alone,
         // and so do the chords the window swallows before this seam: local
         // scrollback keys, tab switching, and Ctrl+Shift+C itself, which would
         // otherwise wipe the selection it was pressed to copy.
         //
-        // A *release* is excluded, and must be. Under kitty's
-        // `REPORT_EVENT_TYPES` a release encodes to bytes of its own, and
-        // `State::on_key_release` forwards one for every key whose press a binding
-        // consumed — so counting releases as typing would have letting go of
+        // A release is excluded, and must be. Under the kitty keyboard protocol's
+        // REPORT_EVENT_TYPES a release encodes to bytes of its own, and
+        // State::on_key_release forwards one for every key whose press a binding
+        // consumed, so counting releases as typing would have letting go of
         // Ctrl+Shift+C undo the copy that pressing it just made.
         if event != input::KeyEvent::Release {
             self.end_selection_on_input();
+            self.drop_offer();
         }
         self.snap_to_bottom();
         self.bump_cursor(); // keep the cursor solid while typing
@@ -250,11 +263,13 @@ impl TerminalCore {
         if bracketed {
             self.key_buf.extend_from_slice(b"\x1b[201~");
         }
-        // A paste is input like any other, so it ends the selection too. It costs
-        // the middle-click-repeatedly workflow nothing: the primary offer was
-        // handed to the window when the drag ended and stands on its own, so the
-        // highlight going away does not retract what middle-click pastes.
+        // A paste is input like any other, so it ends the selection and drops a reopened
+        // tab's offer too. Ending the selection costs the middle-click-repeatedly
+        // workflow nothing: the primary offer was handed to the window when the drag
+        // ended and stands on its own, so the highlight going away does not retract
+        // what middle-click pastes.
         self.end_selection_on_input();
+        self.drop_offer();
         self.snap_to_bottom();
         let sent = self.send_key_buf();
         if self.key_buf.capacity() > BUF_KEEP {

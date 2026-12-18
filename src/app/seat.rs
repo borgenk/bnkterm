@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::app::State;
 use crate::app::clipboard::Transport;
 use crate::app::message::{PointerEvent, Side};
+use crate::app::terminal::Answer;
 use crate::error::{Error, Result};
 use crate::input;
 use crate::keymode::{self, Disposition, KeyMode, WindowAction};
@@ -291,6 +292,16 @@ impl State {
         if let Some(named) = resolved
             && self.tabs.active_mut().handle_scroll_key(named, mods)
         {
+            return Ok(());
+        }
+        // A reopened tab asking whether to run its program's command takes the keys its
+        // panel names. Any other key goes on to the shell, which drops the offer.
+        if let Some(key) = resolved
+            && self.tabs.active().panel_on_screen()
+            && let Some(answer) = Answer::of(key, mods)
+        {
+            self.stop_repeat();
+            self.tabs.active_mut().answer_offer(answer)?;
             return Ok(());
         }
         // Send the key, and if it produced bytes and the keymap marks it
@@ -895,6 +906,8 @@ mod tests {
     use crate::app::seat::*;
     use crate::app::tests::{event, window};
     use crate::platform::verdict::Refusal;
+    use crate::program_resume::Command;
+    use crate::shell_integration::Shell;
 
     /// The pointer resting on plain, unclaimed grid text.
     const OVER_TEXT: PointerFacts = PointerFacts {
@@ -1237,6 +1250,136 @@ mod tests {
         keyboard_event(&mut state, wl_keyboard::EV_MODIFIERS, &[0, CTRL, 0, 0, 0]);
         press_tab(&mut state);
         assert_ne!(state.tabs.active_id(), first, "Ctrl+Tab switches");
+    }
+
+    /// The Enter key, and the key the minimal keymap types a with.
+    const KEY_ENTER: u32 = 28;
+    const KEY_A: u32 = 30;
+
+    fn press(state: &mut State, key: u32) {
+        let pressed = wl_keyboard::KEY_STATE_PRESSED;
+        keyboard_event(state, wl_keyboard::EV_KEY, &[1, 0, key, pressed]);
+    }
+
+    /// Pump the window's tabs until done holds, for up to five seconds.
+    fn pump_until(state: &mut State, done: impl Fn(&State) -> bool) -> bool {
+        let stop = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < stop {
+            let _ = state.tabs.pump_all(false);
+            if done(state) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The row the shell's prompt is on, which follows the demo text the tab starts with.
+    fn prompt_row(state: &State) -> String {
+        let core = state.tabs.active();
+        let rows = (0..core.dimensions().1).map(|row| core.row_string(row));
+        let row = rows.rev().find(|row| row.contains("$ "));
+        let row = row.unwrap_or_default();
+        let prompt = row.find("$ ").map_or("", |at| &row[at..]);
+        prompt.trim_end().to_string()
+    }
+
+    /// A window whose tab asks whether to run prog --resume abc, at a shell that reads
+    /// one line the way a line editor does and prints it, with a frame showing the panel
+    /// presented when presented. None where no child can be started.
+    fn window_asking(presented: bool) -> Option<(State, std::os::unix::net::UnixStream)> {
+        let (mut state, compositor) = window(&["one"]);
+        state
+            .xkb
+            .load_minimal_keymap()
+            .expect("the minimal keymap compiles");
+        let core = state.tabs.active_mut();
+        let argv = ["prog", "--resume", "abc"].map(str::to_string);
+        let command = Command::new("/", &argv).expect("a command");
+        core.offer(command, Shell::Bash, false, None);
+        let script = r#"stty -icanon -echo
+printf '\033]133;A\007$ '
+IFS= read -r line
+printf 'read %s' "$line"
+read -r _"#;
+        if core.spawn_program(&["/bin/sh", "-c", script]).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return None;
+        }
+        let asking = |state: &State| state.tabs.active().asked_command().is_some();
+        assert!(pump_until(&mut state, asking), "the panel asks");
+        if presented {
+            state.tabs.clear_dirty();
+        }
+        Some((state, compositor))
+    }
+
+    #[test]
+    fn enter_before_a_frame_shows_the_resume_panel_goes_to_the_shell() {
+        let Some((mut state, _compositor)) = window_asking(false) else {
+            return;
+        };
+        press(&mut state, KEY_ENTER);
+        assert!(
+            pump_until(&mut state, |state| prompt_row(state) == "$ read"),
+            "the user saw a bare prompt, and Enter reads an empty line: {:?}",
+            prompt_row(&state)
+        );
+        assert_eq!(state.tabs.active().asked_command(), None, "the offer drops");
+    }
+
+    #[test]
+    fn enter_at_the_resume_panel_runs_the_command_and_not_an_empty_line() {
+        let Some((mut state, _compositor)) = window_asking(true) else {
+            return;
+        };
+        press(&mut state, KEY_ENTER);
+        let line = "$ read command env -- 'prog' '--resume' 'abc'";
+        assert!(
+            pump_until(&mut state, |state| prompt_row(state) == line),
+            "the command is typed in and Enter after it: {:?}",
+            prompt_row(&state)
+        );
+        assert_eq!(state.tabs.active().asked_command(), None);
+    }
+
+    #[test]
+    fn a_paste_at_the_resume_panel_drops_the_offer() {
+        let Some((mut state, _compositor)) = window_asking(true) else {
+            return;
+        };
+        state
+            .tabs
+            .active_mut()
+            .paste(b"ls".to_vec())
+            .expect("pasted");
+        assert_eq!(state.tabs.active().asked_command(), None);
+        press(&mut state, KEY_ENTER);
+        assert!(
+            pump_until(&mut state, |state| prompt_row(state) == "$ read ls"),
+            "Enter runs what was pasted: {:?}",
+            prompt_row(&state)
+        );
+    }
+
+    #[test]
+    fn a_key_the_resume_panel_does_not_name_goes_to_the_shell_and_drops_the_offer() {
+        let Some((mut state, _compositor)) = window_asking(true) else {
+            return;
+        };
+        press(&mut state, KEY_A);
+        assert_eq!(state.tabs.active().asked_command(), None, "the panel goes");
+        press(&mut state, KEY_ENTER);
+        assert!(
+            pump_until(&mut state, |state| prompt_row(state) == "$ read a"),
+            "the key, and the Enter after it, reach the shell: {:?}",
+            prompt_row(&state)
+        );
+        let saved = state.tabs.saved(false).expect("a tab");
+        assert!(
+            saved.tabs().all(|tab| tab.command.is_none()),
+            "and the command is not offered again"
+        );
     }
 
     type LosePointer = fn(&mut State);

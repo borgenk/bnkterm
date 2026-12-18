@@ -222,8 +222,9 @@ pub(super) struct WindowSave {
     tabs_due: Option<Instant>,
     /// When the screens output has changed are next written, set the same way.
     screens_due: Option<Instant>,
-    /// When a tab last closed because its shell ended.
-    shell_ended: Option<Instant>,
+    /// When a tab last closed because its shell ended, or a program that reported how
+    /// to start it again ended.
+    ended: Option<Instant>,
 }
 
 impl WindowSave {
@@ -236,7 +237,7 @@ impl WindowSave {
                 screens,
                 tabs_due: None,
                 screens_due: None,
-                shell_ended: None,
+                ended: None,
             }),
             Err(error) => {
                 eprintln!("bnkterm: cannot save this window's tabs: {error}");
@@ -250,10 +251,11 @@ impl WindowSave {
         if changes.tabs && self.tabs_due.is_none() {
             self.tabs_due = Some(now + SAVE_DELAY);
         }
-        if changes.shell_ended {
-            // A shutdown ends the shells and bnkterm together. A tab whose shell ended is
-            // written out of the window only once bnkterm has outlived it by SAVE_DELAY.
-            self.shell_ended = Some(now);
+        if changes.ended {
+            // A shutdown ends the shells, their programs and bnkterm together. A tab whose
+            // shell ended, or a command whose program did, is written out of the window
+            // only once bnkterm has outlived it by SAVE_DELAY.
+            self.ended = Some(now);
             self.tabs_due = self.tabs_due.max(Some(now + SAVE_DELAY));
         }
         if changes.screens && self.screens && self.screens_due.is_none() {
@@ -262,11 +264,11 @@ impl WindowSave {
     }
 
     /// What a window the compositor closed writes before it goes: the changed screens, and
-    /// the tabs, unless a shell ended within SAVE_DELAY of now.
+    /// the tabs, unless a shell or a program ended within SAVE_DELAY of now.
     fn closing_writes(&self, now: Instant) -> (bool, bool) {
-        let shell_just_ended = self.shell_ended.is_some_and(|at| now < at + SAVE_DELAY);
+        let just_ended = self.ended.is_some_and(|at| now < at + SAVE_DELAY);
         (
-            self.tabs_due.is_some() && !shell_just_ended,
+            self.tabs_due.is_some() && !just_ended,
             self.screens_due.is_some(),
         )
     }
@@ -326,8 +328,9 @@ impl State {
 /// Settle the saved tabs of a window that closed, and wait for them to be written.
 ///
 /// Closed by the compositor, it keeps them, with what changed since the last write written
-/// now, except a tab list a shell ended within SAVE_DELAY of: a compositor can close its
-/// windows at a logout while the shells are ending, and that list would be short of them.
+/// now, except a tab list a shell or a program ended within SAVE_DELAY of: a compositor can
+/// close its windows at a logout while the shells and their programs are ending, and that
+/// list would be short of them.
 /// With its last tab ended it is gone for good: the window leaves the screen at once, and
 /// its tabs are forgotten after FORGET_GRACE.
 pub(super) fn finish(mut state: State) {
@@ -387,6 +390,52 @@ mod tests {
 
     fn layout(window: &SavedWindow) -> (usize, usize) {
         (window.tabs().count(), window.active())
+    }
+
+    #[test]
+    fn a_command_a_timer_runs_arms_the_save_on_its_turn() {
+        use crate::program_resume::Command;
+        use crate::shell_integration::Shell;
+
+        let scratch = ScratchDir::new("saved-offer-timer");
+        let (mut state, _store, _id) = saved_window(&scratch, &["one"], false);
+        let core = state.tabs.active_mut();
+        let argv = ["true"].map(str::to_string);
+        core.offer(
+            Command::new("/", &argv).expect("a command"),
+            Shell::Bash,
+            true,
+            None,
+        );
+        // A line editor that never asks for bracketed paste, so the command runs when the
+        // wait for it runs out, on a timer and not on output.
+        let script = r#"stty -icanon -echo; printf '\033]133;A\007$ '; read -r _; read -r _"#;
+        if core.spawn_program(&["/bin/sh", "-c", script]).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.tabs.active().offer_check_at().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the offer waits for bracketed paste"
+            );
+            let _ = state.tabs.pump_all(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let now = Instant::now();
+        state.note_saved_changes(now);
+        state.save_if_due(now + SAVE_DELAY);
+        assert_eq!(state.save_due(), None, "nothing waits to be written");
+
+        std::thread::sleep(Duration::from_millis(300));
+        state.service_timers(Instant::now()).expect("serviced");
+        assert_eq!(state.tabs.active().saved_command(), None, "the command ran");
+        assert!(
+            state.save_due().is_some(),
+            "the save is armed on the turn the command ran, so a crash before the next \
+             event cannot leave it saved to run again"
+        );
     }
 
     #[test]
@@ -451,7 +500,7 @@ mod tests {
         };
         let ended = SavedChanges {
             tabs: true,
-            shell_ended: true,
+            ended: true,
             ..SavedChanges::default()
         };
         save.note(changed, now);

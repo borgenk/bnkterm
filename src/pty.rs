@@ -85,6 +85,12 @@ pub fn terminal_env() -> Vec<EnvVar> {
         // list, and OSC 8 has no capability query. FORCE_HYPERLINK overrides the list,
         // and bnkterm renders OSC 8.
         set("FORCE_HYPERLINK", "1"),
+        // A token from the terminal this one runs in would sign reports to that one. A
+        // shell whose tab keeps commands is given a token of its own.
+        EnvVar {
+            name: crate::program_resume::TOKEN_VAR,
+            value: None,
+        },
     ]
 }
 
@@ -103,6 +109,17 @@ impl Launch {
     pub fn with_env(mut self, env: Vec<EnvVar>) -> Self {
         self.env = env;
         self
+    }
+
+    /// This launch with name set to value as well. For a local shell: on the Flatpak host
+    /// the variables are already in the argv.
+    pub fn with_var(&self, name: &'static str, value: &str) -> Self {
+        let mut launch = self.clone();
+        launch.env.push(EnvVar {
+            name,
+            value: Some(value.to_string()),
+        });
+        launch
     }
 
     pub fn target(&self) -> Target {
@@ -312,6 +329,11 @@ impl Pty {
         self.target
     }
 
+    /// The child's pid.
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
     /// The master fd, for the event loop to `poll` alongside the Wayland socket.
     pub fn fd(&self) -> RawFd {
         self.master.as_raw_fd()
@@ -397,6 +419,29 @@ impl Pty {
         (!name.is_empty()).then(|| name.to_string())
     }
 
+    /// Whether the child itself holds the terminal, as a shell at its prompt does: its
+    /// tty's foreground process group is its own, and no child of it is in that group. A
+    /// job started with job control has a group of its own, and a program a startup file
+    /// starts without it shares the shell's, so both checks are needed. False when /proc
+    /// cannot tell. Read while a tab waits to offer a command, never on the byte path.
+    pub fn holds_terminal(&self) -> bool {
+        let stat = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        if self.target != Target::Local
+            || stat(self.pid).and_then(|stat| parse_tpgid(&stat)) != Some(self.pid)
+        {
+            return false;
+        }
+        let children = format!("/proc/{0}/task/{0}/children", self.pid);
+        let Ok(children) = std::fs::read_to_string(children) else {
+            return false;
+        };
+        children
+            .split_ascii_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .filter_map(|child: i32| parse_state_and_pgrp(&stat(child)?))
+            .all(|(state, pgrp)| state == 'Z' || pgrp != self.pid)
+    }
+
     /// What the line discipline is doing right now (see [`TtyMode`]), read straight
     /// from the kernel. `None` if the tty is gone, in which case the caller keeps
     /// whatever it last saw rather than inventing a mode.
@@ -470,6 +515,15 @@ impl ZombieChild {
 fn parse_tpgid(stat: &str) -> Option<i32> {
     let after_comm = stat.rsplit_once(')')?.1;
     after_comm.split_whitespace().nth(5)?.parse().ok()
+}
+
+/// The state and the process group from a process's stat line in /proc, read from after the last
+/// ")" as parse_tpgid reads: state, ppid, pgrp.
+fn parse_state_and_pgrp(stat: &str) -> Option<(char, i32)> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let pgrp = fields.nth(1)?.parse().ok()?;
+    Some((state, pgrp))
 }
 
 /// Resolve `program` to a path the child can `execve`, searching `$PATH` when it has no
@@ -985,6 +1039,9 @@ mod tests {
         // Malformed input yields None, never a panic on attacker-adjacent data.
         assert_eq!(parse_tpgid("garbage with no paren"), None);
         assert_eq!(parse_tpgid("7 (sh) S 1 7"), None);
+        assert_eq!(parse_state_and_pgrp(stat), Some(('S', 1234)));
+        assert_eq!(parse_state_and_pgrp(nasty), Some(('R', 42)));
+        assert_eq!(parse_state_and_pgrp("7 (sh) Z 1"), None);
     }
 
     #[test]

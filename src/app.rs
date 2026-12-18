@@ -166,12 +166,19 @@ pub unsafe fn run(verbosity: Verbosity, restore: Restore) -> crate::error::Resul
             &crate::shell_integration::local_bases(),
         ),
     };
+    let shell_kind = crate::shell_integration::Shell::named(Some(shell.as_ref()));
     let launch = shell_launch(shell, shell_integration.as_ref(), host.is_some());
     let screens = config.restore_scrollback;
+    let unasked = config.resume_without_asking.clone();
     let mut state = State::new(config, false, verbosity, launch, launch_token)?;
     if let Some(claim) = opening.claim {
         state.reopen_screens = screens.then(|| claim.screens());
         state.window_save = WindowSave::start(claim, opening.saved.as_ref(), screens);
+        // A window that is saved keeps the commands its programs report, except as root
+        // and for a shell on the Flatpak host, whose processes this one cannot see.
+        if state.window_save.is_some() && host.is_none() && !crate::program_resume::runs_as_root() {
+            state.tabs.keep_commands(shell_kind, unasked);
+        }
     }
     state.reopen = opening.saved;
     state.bring_up_surface()?;
@@ -831,9 +838,8 @@ impl State {
             self.update_pointer_shape();
             // Fire any blink toggle or key repeat that has come due, all against one
             // clock read: a timer that fires must disarm against the same instant its
-            // neighbors were judged by. Changes to the tabs this turn arm the save first.
+            // neighbors were judged by.
             let now = Instant::now();
-            self.note_saved_changes(now);
             self.service_timers(now)?;
             // Pace to the compositor, so a burst collapses into a single repaint. A
             // resize the configures have piled up rides the same pacing, and lands
@@ -916,11 +922,15 @@ impl State {
     /// synchronized-output hold and the debounced resize are the tabs' (they build the
     /// frame and own the children); key repeat and saving the tabs are the window's, which
     /// holds the compositor's repeat_info, the key being held down, and the saved window.
+    ///
+    /// The tabs' changes this turn, from their output and from these timers (a reopened
+    /// tab's command run, a repeated key), arm the save before it is judged.
     fn service_timers(&mut self, now: Instant) -> Result<()> {
         self.tabs.service_due(now)?;
         if self.repeat_at.is_some_and(|at| at <= now) {
             self.fire_repeat()?;
         }
+        self.note_saved_changes(now);
         self.save_if_due(now);
         Ok(())
     }

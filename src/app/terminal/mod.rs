@@ -27,11 +27,14 @@
 //!   pointer.rs  the grid under the pointer: selection, mouse reports, hovered links
 //!   frame.rs    what is shown: resize, the view's scroll, the scrollbar, the display
 //!               list, and the timers that change a frame (blink, sync hold, bell)
+//!   resume.rs   the commands its programs report would start them again, and the one
+//!               a reopened tab offers at its shell's first prompt, and asks about
 //! ```
 
 mod frame;
 mod io;
 mod pointer;
+mod resume;
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -40,13 +43,16 @@ use crate::app::layout::TerminalGeometry;
 use crate::app::message::ToWindow;
 use crate::app::terminal::frame::BLINK_TOGGLES;
 use crate::app::terminal::pointer::Drag;
+use crate::app::terminal::resume::Offer;
 use crate::color::Theme;
 use crate::config::TabBarConfig;
 use crate::gather::{GatherEnd, Gatherer};
 use crate::grid::{LinkProbe, Screen};
+use crate::input::{Key, Mods};
 use crate::mouse::MouseButton;
 use crate::platform::host::Hostname;
 use crate::platform::scroll::Scrollbar;
+use crate::program_resume::{Records, Token};
 use crate::program_status::State;
 use crate::pty::{Pty, Target, TtyMode};
 use crate::saved_windows::SavedScreen;
@@ -80,6 +86,36 @@ pub(super) struct PumpOutcome {
     pub(super) bytes: usize,
     pub(super) more: bool,
     pub(super) end: Option<GatherEnd>,
+}
+
+/// The user's answer to the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Answer {
+    /// Type the command in and run it.
+    Run,
+    /// Type the command in, to be edited, run or dropped at the prompt.
+    Edit,
+    /// Drop the command.
+    Dismiss,
+}
+
+impl Answer {
+    /// The answer a key press gives: Enter runs, E types in, Escape drops. E is what the
+    /// key types, so AltGr+E's euro sign or a dead accent's é is not it. None for any
+    /// other key, and for any key with Ctrl, Alt or Super held; such a key goes on to the
+    /// shell, which drops the offer.
+    pub(in crate::app) fn of(key: Key, mods: Mods) -> Option<Self> {
+        if mods.any(Mods::CTRL | Mods::ALT | Mods::SUPER) {
+            return None;
+        }
+        let plain = mods == Mods::NONE;
+        match key {
+            Key::Enter | Key::KeypadEnter if plain => Some(Self::Run),
+            Key::Escape if plain => Some(Self::Dismiss),
+            Key::Char { typed, .. } if typed.eq_ignore_ascii_case(&'e') => Some(Self::Edit),
+            _ => None,
+        }
+    }
 }
 
 /// The terminal half of the app: the PTY, parser, and grid, plus the state that
@@ -239,6 +275,16 @@ pub(super) struct TerminalCore {
     shell_dir: Option<std::path::PathBuf>,
     /// Output has changed the screen since it was last saved.
     unsaved_screen: bool,
+    /// The token the shell was started with, which the reports its programs make are
+    /// checked against. None when the tab keeps no commands.
+    resume_token: Option<Token>,
+    /// What the programs in the tab reported would start them again.
+    programs: Records,
+    /// The command a reopened tab offers at its shell's first prompt, until it is
+    /// answered.
+    offer: Option<Offer>,
+    /// The offer was answered or dropped since the tabs were last saved.
+    offer_changed: bool,
     /// A foreground job's name (`comm`), re-read alongside `cwd`. Labels a tab with
     /// no explicit title, selects configured directory prefixes when a title is set,
     /// and marks a remote session. `None` at the original shell, before the first read,
@@ -295,6 +341,10 @@ impl TerminalCore {
             cwd: None,
             shell_dir: None,
             unsaved_screen: false,
+            resume_token: None,
+            programs: Records::default(),
+            offer: None,
+            offer_changed: false,
             foreground: None,
         }
     }
@@ -813,6 +863,7 @@ mod tests {
             selection: None,
             hover: None,
             preview: None,
+            offer: None,
             scale: Scale::ONE,
             scrollbar: &bar,
         });

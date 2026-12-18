@@ -49,8 +49,9 @@
 //! into their own [`DrawCmd::Text`], and a rune that could join its neighbour's
 //! cluster drawn as a run of one, so the pitch stays uniform), then underline/strike
 //! rules and the hovered link's rule, and finally the cursor on top. Over the whole
-//! grid come the overlay scrollbar and, while Ctrl is held over a link, the plate
-//! that previews its target. Everything past the base fill is emitted only where it
+//! grid come the overlay scrollbar, the panel a reopened tab asks with before it runs
+//! its program's command, and, while Ctrl is held over a link, the plate that previews
+//! its target. Everything past the base fill is emitted only where it
 //! is not the default, so an idle screen of mostly-blank cells produces a short list
 //! and an unchanged frame diffs to nothing.
 //!
@@ -73,10 +74,12 @@
 //!                 band, and the hovered link's rule
 //!   cursor.rs     the cursor in each shape, and the password padlock
 //!   scrollbar.rs  the overlay scrollbar and the lane it is grabbed in
+//!   offer.rs      the panel that asks whether to run a reopened tab's command
 //!   preview.rs    the plate that previews a hovered link's target
 //! ```
 
 mod cursor;
+mod offer;
 mod preview;
 mod rows;
 mod scrollbar;
@@ -338,6 +341,9 @@ pub struct FrameInputs<'a> {
     /// held: drawn on a plate beside [`Self::hover`], over the grid and its scrollbar.
     /// `None` draws nothing.
     pub preview: Option<&'a str>,
+    /// The command a reopened tab asks whether to run, shown on a panel under the
+    /// cursor's row. None draws nothing.
+    pub offer: Option<&'a str>,
     /// The display scale, so the scrollbar's logical pixel constants land at the right
     /// device size. [`Scale::ONE`] in a test or a headless build.
     pub scale: Scale,
@@ -349,6 +355,19 @@ pub struct FrameInputs<'a> {
     /// carries no geometry: the painter derives that from the grid and the screen's
     /// [`Screen::scroll_extent`] each frame.
     pub scrollbar: &'a Scrollbar,
+}
+
+/// How the panel a reopened tab asks with lays its command out on a grid: the cells its
+/// text wraps at, the lines the command takes, and whether all of it shows. The painter
+/// draws from it, and the tab answers Enter from it, so Enter runs only a command the
+/// panel shows whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OfferLayout {
+    width: usize,
+    lines: i32,
+    whole: bool,
+    /// The cells the widest command line takes.
+    widest: usize,
 }
 
 /// The three rectangles the overlay scrollbar owns down the right edge of the pane: the
@@ -409,6 +428,9 @@ pub fn build_display_list_into(
     }
     painter.cursor(inputs.cursor, cols, rows);
     painter.push_scrollbar(inputs.pane);
+    if let Some(command) = inputs.offer {
+        painter.push_offer(command, cols, rows);
+    }
     if let Some(text) = inputs.preview {
         painter.push_link_preview(text, cols, rows);
     }
@@ -901,6 +923,7 @@ mod tests {
             selection: None,
             hover: None,
             preview: None,
+            offer: None,
             scale: Scale::ONE,
             scrollbar: &HIDDEN_BAR,
         }

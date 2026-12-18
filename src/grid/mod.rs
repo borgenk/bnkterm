@@ -1233,6 +1233,9 @@ pub struct Screen {
     /// compositor connection, so it queues the request here the same way it queues query
     /// replies, and the app drains it and does the Wayland half.
     clipboard_writes: Vec<(ClipboardTarget, Vec<u8>)>,
+    /// The bodies of OSC 7577 reports, as they came. The tab checks each against a token
+    /// the grid never sees, and drains these after each parse batch.
+    resume_reports: Vec<Vec<u8>>,
     /// `OSC 7501` records, one table for both screens: a record belongs to the terminal.
     program_status: Records,
     /// The child rang the bell (BEL, `0x07`) since the app last looked. What a bell
@@ -1364,6 +1367,7 @@ impl Screen {
             last_printed: None,
             synchronized: false,
             clipboard_writes: Vec::new(),
+            resume_reports: Vec::new(),
             program_status: Records::default(),
             bell: false,
             focus_events: false,

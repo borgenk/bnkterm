@@ -1,6 +1,7 @@
 //! Saved windows: each window's tabs kept on disk, so a start after a reboot, a crash or a
-//! quit reopens them, each tab in the directory its shell was in and, when screens are
-//! saved, showing what it last showed.
+//! quit reopens them, each tab in the directory its shell was in, with the command its
+//! program said would start it again and, when screens are saved, showing what it last
+//! showed.
 //!
 //! ```text
 //!   $XDG_STATE_HOME/bnkterm/windows/    0700
@@ -23,17 +24,22 @@
 //! ```text
 //!   window file                                  screen file
 //!   0       "BNKW"                               0    "BNKS"
-//!   4       u8   version                         4    u8   version
+//!   4       u8   version, 2                      4    u8   version, 1
 //!   5       u8   0                               5    u8   0
 //!   6       u16  the tab showing                 6    u16  columns
 //!   8       u16  tabs, n                         8    u16  rows
-//!   10      n x (u32 screen, u16 path length)    10   the rows, as the escape
-//!   10+6n   the paths, back to back                   sequences that rebuild them
+//!   10      n x (u32 screen,                     10   the rows, as the escape
+//!                u16 path length,                     sequences that rebuild them
+//!                u16 command length)
+//!   10+8n   each tab's path, then its command, back to back
 //! ```
 //!
-//! A tab with an empty path is one whose directory was not known, and screen 0 is no
-//! screen. A file with the right magic and another version is left for the version that
-//! wrote it. Any other file that does not read is removed.
+//! A tab with an empty path is one whose directory was not known, one with an empty
+//! command has none, and screen 0 is no screen. A command is laid out as
+//! program_resume::Command keeps it. A window file of version 1, which has no command
+//! lengths, is read as if each were 0. A file with the right magic and a version this one
+//! does not read is left for the version that wrote it. Any other file that does not read
+//! is removed.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -46,15 +52,24 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+use crate::program_resume::{COMMAND_MAX, CommandRef};
+
 const WINDOW_MAGIC: &[u8; 4] = b"BNKW";
 const SCREEN_MAGIC: &[u8; 4] = b"BNKS";
 
-/// The layout of both kinds of file this version writes and reads. A change to either one
-/// takes a new number.
-const VERSION: u8 = 1;
+/// The layout of the window file this version writes. A change takes a new number.
+const WINDOW_VERSION: u8 = 2;
+
+/// The window file of the version before, which it still reads.
+const WINDOW_VERSION_1: u8 = 1;
+
+/// The layout of the screen file this version writes and reads. A change takes a new
+/// number.
+const SCREEN_VERSION: u8 = 1;
 
 const WINDOW_HEADER: usize = 10;
-const TAB_ENTRY: usize = 6;
+const TAB_ENTRY: usize = 8;
+const TAB_ENTRY_1: usize = 6;
 const SCREEN_HEADER: usize = 10;
 
 /// The most tabs a window file holds. Each is a shell started at once, so a damaged file
@@ -65,8 +80,8 @@ const TABS_MAX: usize = 128;
 /// directory.
 const PATH_MAX: usize = 4096;
 
-/// The largest window file read: every tab at the longest path.
-const WINDOW_BYTES_MAX: usize = WINDOW_HEADER + TABS_MAX * (TAB_ENTRY + PATH_MAX);
+/// The largest window file read: every tab at the longest path and command.
+const WINDOW_BYTES_MAX: usize = WINDOW_HEADER + TABS_MAX * (TAB_ENTRY + PATH_MAX + COMMAND_MAX);
 
 /// The most cells a saved screen may have. A screen is rebuilt at its saved size before a
 /// byte of it is read, so this bounds what a damaged file can make a start allocate. Far
@@ -158,6 +173,8 @@ pub struct SavedTab<'a> {
     pub screen: Option<ScreenKey>,
     /// The absolute directory its shell was in, or None when that was not known.
     pub dir: Option<&'a Path>,
+    /// What its program said would start it again, if anything did.
+    pub command: Option<CommandRef<'a>>,
 }
 
 impl<'a> SavedTab<'a> {
@@ -188,33 +205,43 @@ impl SavedWindow {
                 .filter(|path| valid_path(path))
                 .unwrap_or_default()
         }
-        let paths: usize = tabs.iter().map(|tab| path(tab).len()).sum();
-        let mut bytes = Vec::with_capacity(WINDOW_HEADER + tabs.len() * TAB_ENTRY + paths);
+        fn command<'a>(tab: &SavedTab<'a>) -> &'a [u8] {
+            tab.command.map(CommandRef::bytes).unwrap_or_default()
+        }
+        let lengths: usize = tabs
+            .iter()
+            .map(|tab| path(tab).len() + command(tab).len())
+            .sum();
+        let mut bytes = Vec::with_capacity(WINDOW_HEADER + tabs.len() * TAB_ENTRY + lengths);
         bytes.extend_from_slice(WINDOW_MAGIC);
-        bytes.extend_from_slice(&[VERSION, 0]);
+        bytes.extend_from_slice(&[WINDOW_VERSION, 0]);
         push_u16(&mut bytes, active.min(last));
         push_u16(&mut bytes, tabs.len());
         for tab in tabs {
             let screen = tab.screen.map_or(0, |key| key.0.get());
             bytes.extend_from_slice(&screen.to_le_bytes());
             push_u16(&mut bytes, path(tab).len());
+            push_u16(&mut bytes, command(tab).len());
         }
         for tab in tabs {
             bytes.extend_from_slice(path(tab));
+            bytes.extend_from_slice(command(tab));
         }
         Some(Self { bytes })
     }
 
     /// The window bytes hold, checked whole: the lengths must add up to the size, every
-    /// path must be absolute, no two tabs may share a screen, and the tab showing must be
-    /// one of them.
+    /// path must be absolute, every command must read, no two tabs may share a screen, and
+    /// the tab showing must be one of them.
     pub fn decode(bytes: Vec<u8>) -> Result<Self, Unreadable> {
         if bytes.get(..4) != Some(WINDOW_MAGIC) {
             return Err(Unreadable::Damaged);
         }
-        if bytes.get(4) != Some(&VERSION) {
-            return Err(Unreadable::OtherVersion);
-        }
+        let bytes = match bytes.get(4) {
+            Some(&WINDOW_VERSION) => bytes,
+            Some(&WINDOW_VERSION_1) => from_version_1(&bytes).ok_or(Unreadable::Damaged)?,
+            _ => return Err(Unreadable::OtherVersion),
+        };
         let window = Self { bytes };
         window.check().ok_or(Unreadable::Damaged)?;
         Ok(window)
@@ -224,26 +251,33 @@ impl SavedWindow {
         let count = self.count()?;
         let table_end = WINDOW_HEADER.checked_add(count.checked_mul(TAB_ENTRY)?)?;
         let entries = self.bytes.get(WINDOW_HEADER..table_end)?;
-        let paths: usize = entries
+        let lengths: usize = entries
             .as_chunks::<TAB_ENTRY>()
             .0
             .iter()
-            .map(|entry| tab_entry(entry).1)
+            .map(|entry| {
+                let (_, path, command) = tab_entry(entry);
+                path + command
+            })
             .sum();
         let well_formed = self.bytes.get(5) == Some(&0)
             && (1..=TABS_MAX).contains(&count)
             && self.active() < count
-            && table_end + paths == self.bytes.len();
+            && table_end + lengths == self.bytes.len();
         if !well_formed {
             return None;
         }
         let mut screens = HashSet::new();
-        for tab in self.tabs() {
-            let path_ok = tab
-                .dir
-                .is_none_or(|dir| valid_path(dir.as_os_str().as_bytes()));
-            let screen_ok = tab.screen.is_none_or(|key| screens.insert(key));
-            if !path_ok || !screen_ok {
+        let mut at = table_end;
+        for entry in entries.as_chunks::<TAB_ENTRY>().0 {
+            let (screen, path_len, command_len) = tab_entry(entry);
+            let path = self.bytes.get(at..at + path_len)?;
+            let command = self.bytes.get(at + path_len..at + path_len + command_len)?;
+            at += path_len + command_len;
+            let path_ok = path.is_empty() || valid_path(path);
+            let command_ok = command.is_empty() || CommandRef::new(command).is_some();
+            let screen_ok = screen == 0 || screens.insert(screen);
+            if !path_ok || !command_ok || !screen_ok {
                 return None;
             }
         }
@@ -266,14 +300,19 @@ impl SavedWindow {
             .bytes
             .get(WINDOW_HEADER..WINDOW_HEADER + count * TAB_ENTRY)
             .unwrap_or_default();
-        let mut path_at = WINDOW_HEADER + count * TAB_ENTRY;
+        let mut at = WINDOW_HEADER + count * TAB_ENTRY;
         table.as_chunks::<TAB_ENTRY>().0.iter().map(move |entry| {
-            let (screen, len) = tab_entry(entry);
-            let path = self.bytes.get(path_at..path_at + len).unwrap_or_default();
-            path_at += len;
+            let (screen, path_len, command_len) = tab_entry(entry);
+            let path = self.bytes.get(at..at + path_len).unwrap_or_default();
+            let command = self
+                .bytes
+                .get(at + path_len..at + path_len + command_len)
+                .unwrap_or_default();
+            at += path_len + command_len;
             SavedTab {
                 screen: NonZeroU32::new(screen).map(ScreenKey),
                 dir: (!path.is_empty()).then(|| Path::new(std::ffi::OsStr::from_bytes(path))),
+                command: CommandRef::new(command),
             }
         })
     }
@@ -290,12 +329,32 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
     Some(usize::from(u16::from_le_bytes(*field)))
 }
 
-/// A tab's entry in the table: its screen, and the length of its path.
-fn tab_entry(&[s0, s1, s2, s3, l0, l1]: &[u8; TAB_ENTRY]) -> (u32, usize) {
+/// A tab's entry in the table: its screen, the length of its path and the length of its
+/// command.
+fn tab_entry(&[s0, s1, s2, s3, p0, p1, c0, c1]: &[u8; TAB_ENTRY]) -> (u32, usize, usize) {
     (
         u32::from_le_bytes([s0, s1, s2, s3]),
-        usize::from(u16::from_le_bytes([l0, l1])),
+        usize::from(u16::from_le_bytes([p0, p1])),
+        usize::from(u16::from_le_bytes([c0, c1])),
     )
+}
+
+/// A window file of version 1 laid out as this version reads it: each tab's entry given a
+/// command length of 0. None when its table does not fit in it.
+fn from_version_1(bytes: &[u8]) -> Option<Vec<u8>> {
+    let count = u16_at(bytes, 8)?;
+    let table_end = WINDOW_HEADER.checked_add(count.checked_mul(TAB_ENTRY_1)?)?;
+    let table = bytes.get(WINDOW_HEADER..table_end)?;
+    let mut upgraded = Vec::with_capacity(bytes.len() + 2 * count);
+    upgraded.extend_from_slice(WINDOW_MAGIC);
+    upgraded.push(WINDOW_VERSION);
+    upgraded.extend_from_slice(bytes.get(5..WINDOW_HEADER)?);
+    for entry in table.as_chunks::<TAB_ENTRY_1>().0 {
+        upgraded.extend_from_slice(entry);
+        upgraded.extend_from_slice(&[0, 0]);
+    }
+    upgraded.extend_from_slice(bytes.get(table_end..)?);
+    Some(upgraded)
 }
 
 /// A path a window file keeps: absolute, no longer than the kernel reports, and with no
@@ -323,7 +382,7 @@ impl SavedScreen {
         let (cols16, rows16) = (u16::try_from(cols).ok()?, u16::try_from(rows).ok()?);
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SCREEN_MAGIC);
-        bytes.extend_from_slice(&[VERSION, 0]);
+        bytes.extend_from_slice(&[SCREEN_VERSION, 0]);
         bytes.extend_from_slice(&cols16.to_le_bytes());
         bytes.extend_from_slice(&rows16.to_le_bytes());
         write(&mut bytes);
@@ -336,7 +395,7 @@ impl SavedScreen {
         if bytes.get(..4) != Some(SCREEN_MAGIC) {
             return Err(Unreadable::Damaged);
         }
-        if bytes.get(4) != Some(&VERSION) {
+        if bytes.get(4) != Some(&SCREEN_VERSION) {
             return Err(Unreadable::OtherVersion);
         }
         let screen = Self { bytes };
@@ -839,6 +898,7 @@ fn write(
 mod tests {
     use std::time::{Duration, SystemTime};
 
+    use crate::program_resume::Command;
     use crate::saved_windows::*;
     use crate::testutil::ScratchDir;
 
@@ -856,6 +916,7 @@ mod tests {
             .map(|dir| SavedTab {
                 screen: None,
                 dir: dir.map(Path::new),
+                command: None,
             })
             .collect();
         SavedWindow::encode(active, &tabs).expect("a tab")
@@ -892,6 +953,7 @@ mod tests {
             .map(|&n| SavedTab {
                 screen: Some(key(n)),
                 dir: None,
+                command: None,
             })
             .collect();
         SavedWindow::encode(0, &tabs).expect("tabs")
@@ -926,18 +988,23 @@ mod tests {
     fn a_window_reads_back_as_it_was_written() {
         let odd =
             std::ffi::OsStr::from_bytes(b"/home/user/a b\n%41\t\x7f\xff/bl\xc3\xa5b\xc3\xa6r");
+        let args = ["prog", "--resume", "it's a; $(b)"].map(str::to_string);
+        let command = Command::new("/home/user/projects", &args).expect("a command");
         let tabs = [
             SavedTab {
                 screen: Some(key(3)),
                 dir: Some(Path::new("/home/user/projects")),
+                command: None,
             },
             SavedTab {
                 screen: None,
                 dir: Some(Path::new(odd)),
+                command: None,
             },
             SavedTab {
                 screen: Some(key(9)),
                 dir: None,
+                command: Some(command.view()),
             },
         ];
         let saved = SavedWindow::encode(1, &tabs).expect("a window");
@@ -958,10 +1025,12 @@ mod tests {
             SavedTab {
                 screen: None,
                 dir: Some(Path::new(&long)),
+                command: None,
             },
             SavedTab {
                 screen: None,
                 dir: Some(Path::new("relative")),
+                command: None,
             },
         ];
         let saved = SavedWindow::encode(5, &tabs).expect("a window");
@@ -986,6 +1055,7 @@ mod tests {
             &[SavedTab {
                 screen: Some(key(1)),
                 dir: Some(Path::new("/a")),
+                command: None,
             }],
         )
         .expect("a window")
@@ -999,7 +1069,7 @@ mod tests {
         };
         assert!(SavedWindow::decode(good.clone()).is_ok());
         assert!(matches!(
-            SavedWindow::decode(changed(4, VERSION + 1)),
+            SavedWindow::decode(changed(4, WINDOW_VERSION + 1)),
             Err(Unreadable::OtherVersion)
         ));
         assert!(
@@ -1021,10 +1091,65 @@ mod tests {
             &[SavedTab {
                 screen: Some(key(4)),
                 dir: None,
+                command: None,
             }; 2],
         )
         .expect("two tabs");
         assert!(damaged(two.bytes), "two tabs sharing one screen");
+
+        let args = ["ls".to_string()];
+        let command = Command::new("/", &args).expect("a command");
+        let with_command = SavedWindow::encode(
+            0,
+            &[SavedTab {
+                screen: None,
+                dir: None,
+                command: Some(command.view()),
+            }],
+        )
+        .expect("a window")
+        .bytes;
+        let mut relative = with_command.clone();
+        let cwd_at = WINDOW_HEADER + TAB_ENTRY + 2;
+        relative[cwd_at] = b'a';
+        assert!(
+            damaged(relative),
+            "a command starting in a relative directory"
+        );
+    }
+
+    #[test]
+    fn a_window_saved_before_tabs_had_commands_reads_without_them() {
+        // Version 1: no command lengths in the table.
+        let mut first = b"BNKW\x01\x00\x01\x00\x02\x00".to_vec();
+        first.extend_from_slice(&[3, 0, 0, 0, 2, 0]);
+        first.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        first.extend_from_slice(b"/a");
+        let read = SavedWindow::decode(first.clone()).expect("reads");
+        assert_eq!(read.active(), 1);
+        let tabs: Vec<_> = read.tabs().collect();
+        assert_eq!(
+            tabs,
+            [
+                SavedTab {
+                    screen: Some(key(3)),
+                    dir: Some(Path::new("/a")),
+                    command: None,
+                },
+                SavedTab::default()
+            ]
+        );
+        assert!(
+            matches!(
+                SavedWindow::decode(first[..first.len() - 1].to_vec()),
+                Err(Unreadable::Damaged)
+            ),
+            "cut short"
+        );
+        assert!(matches!(
+            SavedWindow::decode(first[..WINDOW_HEADER + 4].to_vec()),
+            Err(Unreadable::Damaged)
+        ));
     }
 
     #[test]
@@ -1074,6 +1199,7 @@ mod tests {
         let tab = SavedTab {
             screen: None,
             dir: Some(&gone),
+            command: None,
         };
         assert_eq!(tab.dir_to_open(), Some(scratch.path()));
         assert_eq!(SavedTab::default().dir_to_open(), None);
@@ -1161,6 +1287,7 @@ mod tests {
         let tabs = [("/a", 1), ("/b", 2)].map(|(dir, n)| SavedTab {
             screen: Some(key(n)),
             dir: Some(Path::new(dir)),
+            command: None,
         });
         let jobs = vec![
             Job::Screen(key(1), Some(screen("one"))),
@@ -1252,6 +1379,7 @@ mod tests {
         let tab = SavedTab {
             screen: Some(key(1)),
             dir: None,
+            command: None,
         };
         saver.window(SavedWindow::encode(0, &[tab]).expect("a window"));
         written(saver);

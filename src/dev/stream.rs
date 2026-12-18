@@ -368,8 +368,8 @@ fn invalid_utf8(target: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use crate::dev::sha256;
     use crate::dev::stream::*;
+    use crate::platform::sha256;
 
     #[test]
     fn every_named_stream_meets_its_target() {

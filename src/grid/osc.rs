@@ -25,6 +25,7 @@
 use crate::grid::reply::push_osc_end;
 use crate::grid::*;
 use crate::platform::bytes::{base64_decode, push_decimal};
+use crate::program_resume::BATCH_REPORTS_MAX;
 use crate::program_status::{SEQUENCE_MAX, State};
 
 impl Screen {
@@ -468,6 +469,20 @@ impl Screen {
     /// app drains this after each parse batch, exactly as it drains query replies.
     pub fn take_clipboard_writes(&mut self) -> Vec<(ClipboardTarget, Vec<u8>)> {
         std::mem::take(&mut self.clipboard_writes)
+    }
+
+    /// OSC 7577: a program says how to start it again. Queued for the tab, up to
+    /// BATCH_REPORTS_MAX between drains. A report cut short by the parser's cap loses its
+    /// mac, and the tab ignores it.
+    pub(super) fn osc_program_resume(&mut self, pt: &[u8]) {
+        if self.resume_reports.len() < BATCH_REPORTS_MAX {
+            self.resume_reports.push(pt.to_vec());
+        }
+    }
+
+    /// Take the OSC 7577 reports queued since the last call.
+    pub fn take_resume_reports(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.resume_reports)
     }
 }
 

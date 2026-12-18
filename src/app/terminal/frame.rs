@@ -236,6 +236,7 @@ impl TerminalCore {
                 selection: self.selection,
                 hover: self.hover,
                 preview: (link_preview && self.hover.is_some()).then_some(self.preview.as_str()),
+                offer: self.asked_command(),
                 scale: self.geom.scale,
                 scrollbar: &self.scrollbar,
             },
