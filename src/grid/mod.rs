@@ -74,6 +74,7 @@ use crate::width::width;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 /// Default lines of scrollback the primary screen keeps. Overridable by config
@@ -341,36 +342,63 @@ impl fmt::Debug for Attrs {
 const LINK_LIMIT: usize = u16::MAX as usize - 1;
 
 /// The longest URL that can be interned. foot and wezterm both settle around 2 KB, and
-/// nothing a human clicks is close: the OSC 8 anchors real tools emit (`ls --hyperlink`,
-/// `gcc`'s diagnostics, `delta`) are file URIs of a few dozen to a couple of hundred
+/// nothing a human clicks is close: the OSC 8 anchors real tools emit (ls --hyperlink,
+/// gcc's diagnostics, delta) are file URIs of a few dozen to a couple of hundred
 /// bytes.
 ///
-/// A cap is needed because the only other bound on one URL is `OSC_MAX` (4096), and
-/// **count** was the only thing capped. 65534 distinct 4 KB URIs, one anchored cell each,
-/// pins about 537 MB that `collect_links` can never reclaim — because each one is stored
-/// twice (once in `targets`, once as the `index` key) and every one is live. That is forty
-/// times what the scrollback's own cells cost, from a child that merely prints.
+/// The only other bound on one URL is OSC_MAX (4096), and each is stored twice (once in
+/// targets, once as the index key). At that length 65534 distinct URIs, one anchored
+/// cell each, take about 537 MB, forty times what the scrollback's own cells cost, from a
+/// child that merely prints.
 const LINK_URL_MAX: usize = 2048;
 
-/// The most bytes of URL text the table may hold, counting **both** stored copies.
+/// The most bytes of URL text the table may hold, counting both stored copies.
 ///
-/// [`LINK_URL_MAX`] alone leaves the worst case at 65534 × 2 KB × 2 ≈ 260 MB, which is
-/// still out of proportion to a terminal, so the table carries a byte budget as well as
-/// a count. The number is chosen against what the *text* costs: a full scrollback was
-/// ~13 MB of cells when this was set, so links were allowed roughly half of that.
+/// LINK_URL_MAX alone leaves the worst case at 65534 × 2 KB × 2 ≈ 260 MB, which is out of
+/// proportion to a terminal, so the table carries a byte budget as well as a count. The
+/// budget is a little under what the cells of a full scrollback take (~9.9 MiB).
 ///
-/// Packing the cell to 8 bytes has since taken that yardstick to ~9.9 MiB, so the same
-/// 8 MB is now roughly *all* of what the cells cost rather than half. Left where it is
-/// deliberately — it is still generous rather than tight, which is the property that
-/// matters (see below), and shrinking it would newly turn away sessions that fit before.
-/// Worth revisiting if the cells shrink again.
-///
-/// It is generous rather than tight, and deliberately: at a realistic ~60-byte file URI
-/// this still admits the entire id space (65534 × 60 × 2 ≈ 7.9 MB), so no legitimate
-/// session reaches it. Only a stream of long distinct URIs does, and that one degrades
-/// exactly as a spent id space does — the newest link is not clickable, the text still
-/// reads.
+/// It is generous: at a realistic ~60-byte file URI it still admits the entire id space
+/// (65534 × 60 × 2 ≈ 7.9 MB). A directory listing that links every name can fill either,
+/// and then the oldest links stop being clickable. Their text still reads.
 const LINK_BYTES_MAX: usize = 8 * 1024 * 1024;
+
+/// How many entries of a full intern table one sweep keeps, worked out from how many the
+/// table holds.
+///
+/// A sweep walks every cell the screen holds, so it has to make room for many new entries
+/// however many of the old ones are live. It keeps at most three quarters of the table,
+/// except that the screen being shown may take all but a 128th: what it cites is in view.
+/// Only a grid of more than 49,000 cells can cite that many entries.
+struct Keep {
+    shown: usize,
+    rest: usize,
+}
+
+impl Keep {
+    const fn of(limit: usize) -> Self {
+        Self {
+            shown: limit / 128 * 127,
+            rest: limit / 4 * 3,
+        }
+    }
+
+    /// Whether a sweep may keep this many, the last of them cited by the shown screen or not.
+    fn allows(&self, held: usize, shown: bool) -> bool {
+        held <= if shown { self.shown } else { self.rest }
+    }
+}
+
+const LINK_KEEP: Keep = Keep::of(LINK_LIMIT);
+const STYLE_KEEP: Keep = Keep::of(STYLE_LIMIT);
+
+/// The most bytes of URL text that survive a sweep, whoever cites them. The shown screen
+/// gets no more than history does: long URLs take 6 MB on about 1,500 cells, which any
+/// window has, and a sweep that kept them would make room for a few links at a time.
+const LINK_BYTES_KEEP: usize = LINK_BYTES_MAX / 4 * 3;
+
+// Any URL short enough to store fits after a sweep.
+const _: () = assert!(LINK_BYTES_MAX - LINK_BYTES_KEEP >= 2 * LINK_URL_MAX);
 
 /// How many bytes of query replies may accumulate before further answers are dropped
 /// (see [`Screen::reply`]). Sized far above any real conversation: the chattiest
@@ -420,21 +448,6 @@ struct LinkTable {
     /// Bytes of URL text held, counting both copies. Tracked rather than summed so the
     /// budget check stays O(1) on a path a child can drive.
     bytes: usize,
-    /// Where the grid was the last time a sweep reclaimed nothing: `(epoch, evicted)`.
-    ///
-    /// A sweep walks every cell in both buffers plus the whole scrollback, which is fine
-    /// once but ruinous per anchor — and "per anchor" is exactly where a full table of
-    /// *live* links lands, because every subsequent intern fails and asks for another
-    /// sweep. That was always true of a spent id space; adding a byte budget made the
-    /// same state reachable thirty times sooner, so it stops being theoretical.
-    ///
-    /// Links die when the cells citing them die, and the two things that kill them in
-    /// bulk are a row aging out of history (`evicted`) and the row epoch breaking (an
-    /// alt-screen switch, `ED 2`, a reset). Neither has moved means nothing worth
-    /// sweeping for has happened. A narrower death — one `EL` freeing one link — is
-    /// missed until then, which is a degradation of a state that is already a
-    /// degradation.
-    swept_dry_at: Option<(RowEpoch, u64)>,
 }
 
 /// One interned hyperlink: where it leads, and the verdict on it, judged when it was
@@ -444,15 +457,18 @@ struct LinkTarget {
     verdict: Verdict,
 }
 
+/// The bytes of LINK_BYTES_MAX a link to url takes: the table stores the text twice.
+fn link_cost(url: &str) -> usize {
+    url.len().saturating_mul(2)
+}
+
 impl LinkTable {
-    /// The id for `url`, interning and judging it if this is the first time we have seen
-    /// it. `None` when the table is full — of ids or of bytes — which is the caller's cue to
-    /// collect the dead ids and try once more ([`Screen::intern_link`]). A sweep can free
-    /// either, so both failures are worth retrying after one.
+    /// The id for url, interning and judging it the first time it is seen. None when the
+    /// table is full, of ids or of bytes, which is the caller's cue to sweep and try once
+    /// more. A sweep makes room for both.
     ///
-    /// A URL longer than [`LINK_URL_MAX`] never reaches here: [`Screen::intern_link`]
-    /// turns it away first, because no amount of collecting would make room for it and
-    /// the sweep walks every cell in both buffers.
+    /// The length of url is the caller's to check: Screen::intern_link turns away one
+    /// longer than LINK_URL_MAX.
     fn intern(&mut self, url: &str, hostname: &Hostname) -> Option<LinkId> {
         if let Some(&id) = self.index.get(url) {
             return Some(id);
@@ -460,7 +476,7 @@ impl LinkTable {
         if self.targets.len() >= LINK_LIMIT {
             return None;
         }
-        let cost = url.len().checked_mul(2)?;
+        let cost = link_cost(url);
         if self.bytes.saturating_add(cost) > LINK_BYTES_MAX {
             return None;
         }
@@ -503,32 +519,26 @@ impl LinkTable {
     /// then apply to every cell it kept. `live[i]` speaks for `LinkId(i)`, so slot
     /// zero is [`LinkId::NONE`] and is never a target.
     fn compact(&mut self, live: &[bool]) -> Vec<LinkId> {
-        let mut remap = vec![LinkId::NONE; self.targets.len() + 1];
-        let old = std::mem::take(&mut self.targets);
-        self.index.clear();
-        // Rebuilt from the survivors below, so the byte budget frees exactly what the
-        // sweep dropped.
-        self.bytes = 0;
-        // Counts only survivors, so it is bounded by the table we came in with and
-        // cannot pass `LINK_LIMIT`, let alone wrap.
-        let mut next: u16 = 0;
-        for (slot, target) in old.into_iter().enumerate() {
-            if live.get(slot + 1) != Some(&true) {
-                continue;
-            }
-            next += 1;
-            let id = LinkId(next);
-            if let Some(entry) = remap.get_mut(slot + 1) {
-                *entry = id;
-            }
-            self.bytes = self
-                .bytes
-                .saturating_add(target.url.len().saturating_mul(2));
-            self.index.insert(target.url.clone(), id);
-            self.targets.push(target);
-        }
+        let remap: Vec<LinkId> = renumbered(live).map(LinkId).collect();
+        let mut kept = live.iter().skip(1);
+        self.targets.retain(|_| kept.next() == Some(&true));
+        self.index.retain(|_, id| {
+            *id = remap.get(usize::from(id.0)).copied().unwrap_or_default();
+            id.is_set()
+        });
+        self.bytes = self.targets.iter().map(|t| link_cost(&t.url)).sum();
         remap
     }
+}
+
+/// The new raw id for each old one, from a sweep's marks: the entries it keeps stay in
+/// order and close ranks from 1, and the rest go to 0, which names no entry.
+fn renumbered(live: &[bool]) -> impl Iterator<Item = u16> + '_ {
+    let mut last = 0;
+    live.iter().map(move |&kept| {
+        last += u16::from(kept);
+        if kept { last } else { 0 }
+    })
 }
 
 /// How a cell sits in a wide (2-column) character, which is a fact about *layout*
@@ -604,28 +614,23 @@ impl StyleId {
 /// fatal (see [`Screen::collect_styles`]).
 const STYLE_LIMIT: usize = u16::MAX as usize - 1;
 
-/// The renditions the grid's cells cite by [`StyleId`].
+/// The renditions the grid's cells cite by StyleId.
 ///
-/// Reclaimed by mark-and-sweep rather than reference counting, which is the same call
-/// [`LinkTable`] makes and for a sharper version of the same reason. A refcount would
-/// tax *every cell write* — the hottest path there is — to reclaim a `u16` id space
-/// that a real session never comes close to exhausting; a sweep costs one walk over
-/// the grid, once, on the rare occasion the table actually fills. Emacs reaches the
-/// same conclusion about realized faces, and for the same reason declines to track
-/// dependencies at all: it flushes the cache wholesale instead.
+/// Reclaimed by mark and sweep, as LinkTable is: counting references would tax every
+/// cell write, the hottest path there is, to reclaim a u16 id space few sessions fill. A
+/// sweep is one walk over every cell when the table fills.
 ///
-/// The cost of choosing sweep is that the table is a high-water mark between sweeps
-/// rather than a live count. Bounded at [`STYLE_LIMIT`] entries, which is small against
-/// what the cells themselves cost.
+/// Truecolor pictures do fill it, with renditions that are all still live in history. So
+/// a sweep keeps no more than Keep allows, and the oldest history draws unstyled from
+/// then on. That bounds how often the walks come, whatever the child prints.
+///
+/// Between sweeps the table is a high-water mark, not a live count, bounded at
+/// STYLE_LIMIT entries, which is small against what the cells themselves cost.
 #[derive(Default)]
 struct StyleTable {
     /// Interned renditions; `styles[i]` is `StyleId(i + 1)`, since zero is the default.
     styles: Vec<Style>,
     index: HashMap<Style, StyleId>,
-    /// Where the grid was the last time a sweep reclaimed nothing, exactly as
-    /// [`LinkTable::swept_dry_at`] and for the same reason: a full table of *live*
-    /// styles must not buy a fresh walk over every cell with each new rendition.
-    swept_dry_at: Option<(RowEpoch, u64)>,
 }
 
 impl StyleTable {
@@ -661,24 +666,13 @@ impl StyleTable {
     /// the old-id → new-id map (indexed by the old id's raw value) the caller must then
     /// apply to every cell it kept. Slot zero is [`StyleId::DEFAULT`] and maps to itself.
     fn compact(&mut self, live: &[bool]) -> Vec<StyleId> {
-        let mut remap = vec![StyleId::DEFAULT; self.styles.len() + 1];
-        let old = std::mem::take(&mut self.styles);
-        self.index.clear();
-        // Counts only survivors, so it is bounded by the table we came in with and
-        // cannot pass `STYLE_LIMIT`, let alone wrap.
-        let mut next: u16 = 0;
-        for (slot, style) in old.into_iter().enumerate() {
-            if live.get(slot + 1) != Some(&true) {
-                continue;
-            }
-            next += 1;
-            let id = StyleId(next);
-            if let Some(entry) = remap.get_mut(slot + 1) {
-                *entry = id;
-            }
-            self.index.insert(style, id);
-            self.styles.push(style);
-        }
+        let remap: Vec<StyleId> = renumbered(live).map(StyleId).collect();
+        let mut kept = live.iter().skip(1);
+        self.styles.retain(|_| kept.next() == Some(&true));
+        self.index.retain(|_, id| {
+            *id = remap.get(usize::from(id.0)).copied().unwrap_or_default();
+            *id != StyleId::DEFAULT
+        });
         remap
     }
 
@@ -1477,57 +1471,31 @@ impl Screen {
     }
 
     /// The id for `style`, interning it and sweeping for room if it is new.
-    ///
-    /// Falls back to [`StyleId::DEFAULT`] when the table is full and a sweep cannot
-    /// free anything, which degrades exactly as a spent [`LinkId`] space does: the text
-    /// is still there and still correct, it just draws unstyled. Sixty-five thousand
-    /// *simultaneously live* renditions is not a state any real program reaches.
     fn intern_style(&mut self, style: Style) -> StyleId {
         if let Some(id) = self.styles.intern(style) {
             return id;
         }
-        // A sweep is worth doing once, and worth *not* repeating until something could
-        // have died since. See [`StyleTable::swept_dry_at`].
-        let grid_at = (self.epoch, self.primary.evicted);
-        if self.styles.swept_dry_at == Some(grid_at) {
-            return StyleId::DEFAULT;
-        }
         self.collect_styles();
-        match self.styles.intern(style) {
-            Some(id) => id,
-            None => {
-                self.styles.swept_dry_at = Some(grid_at);
-                StyleId::DEFAULT
-            }
-        }
+        self.styles.intern(style).unwrap_or_default()
     }
 
-    /// Reclaim the ids of renditions no cell carries any more.
+    /// Make room in a full style table: drop the renditions no cell carries any more, and
+    /// past what STYLE_KEEP allows, those only the oldest cells carry.
     ///
-    /// A textbook mark-and-sweep, run only when [`StyleTable::intern`] reports the table
-    /// full, so the walk over every cell is an *event* rather than a per-frame cost. The
-    /// roots are every cell in both buffers plus the pen, because a rendition can be set
-    /// with nothing printed under it yet.
-    ///
-    /// Deliberately not reference counted: see [`StyleTable`].
+    /// The pen's rendition is kept first, because it can be set with nothing printed under
+    /// it yet. A saved cursor (DECSC) needs no keeping: it stores its rendition unpacked,
+    /// so restoring one interns it again.
     fn collect_styles(&mut self) {
-        // `live[i]` speaks for `StyleId(i)`; slot 0 is the default and is never stored.
-        let mut live = vec![false; self.styles.styles.len() + 1];
-        let mark = |id: StyleId, live: &mut Vec<bool>| {
-            if let Some(slot) = live.get_mut(usize::from(id.0)) {
-                *slot = true;
-            }
-        };
-        for buf in [&self.primary, &self.alt] {
-            for row in buf.scrollback.iter().chain(buf.lines.iter()) {
-                for cell in &row.cells {
-                    mark(cell.style_id(), &mut live);
-                }
-            }
-        }
-        // The pen's own cached id. A saved cursor (DECSC) is *not* a root: it stores the
-        // rendition unpacked, so restoring re-interns rather than citing a table entry.
-        mark(self.pen_style.1, &mut live);
+        let mut held = 0;
+        let live = self.newest_live(
+            self.styles.styles.len(),
+            [self.pen_style.1.0],
+            |cell| cell.style.0,
+            |_, shown| {
+                held += 1;
+                STYLE_KEEP.allows(held, shown)
+            },
+        );
 
         let remap = self.styles.compact(&live);
         let renumber = |id: StyleId| {
@@ -1545,6 +1513,62 @@ impl Screen {
             }
         }
         self.pen_style.1 = renumber(self.pen_style.1);
+    }
+
+    /// Which entries of an intern table a sweep keeps: those the roots name, then those the
+    /// cells name, the newest cells first, until the caller's test turns one down. The caller
+    /// also says how many entries the table holds and how to read a cell's raw id into it.
+    ///
+    /// Slot i of the answer speaks for raw id i. Zero names no entry, so it is never marked.
+    /// The test is asked once about each other id, and told whether a root or the screen
+    /// being shown is what cites it.
+    pub(super) fn newest_live(
+        &self,
+        len: usize,
+        roots: impl IntoIterator<Item = u16>,
+        id_of: impl Fn(&PackedCell) -> u16,
+        mut take: impl FnMut(u16, bool) -> bool,
+    ) -> Vec<bool> {
+        let mut live = vec![false; len + 1];
+        let cells = self
+            .rows_newest_first()
+            .flat_map(|(row, shown)| row.cells.iter().map(move |cell| (cell, shown)))
+            .map(|(cell, shown)| (id_of(cell), shown));
+        let _ = roots
+            .into_iter()
+            .map(|id| (id, true))
+            .chain(cells)
+            .try_for_each(|(id, shown)| {
+                match live.get_mut(usize::from(id)) {
+                    Some(kept) if id != 0 && !*kept => {
+                        if !take(id, shown) {
+                            return ControlFlow::Break(());
+                        }
+                        *kept = true;
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            });
+        live
+    }
+
+    /// Every row the screen holds, in the order a sweep keeps what they cite, and whether it
+    /// is on the screen being shown. That screen comes first, then the shell's screen if a
+    /// full-screen program covers it, then history from the newest line back. The frame a
+    /// full-screen program left behind when it exited comes last.
+    fn rows_newest_first(&self) -> impl Iterator<Item = (&buffer::Row, bool)> {
+        let (screen, history) = (&self.primary.lines, &self.primary.scrollback);
+        let alt = &self.alt.lines;
+        let order = if self.on_alt {
+            [alt, screen, history]
+        } else {
+            [screen, history, alt]
+        };
+        order
+            .into_iter()
+            .zip([true, false, false])
+            .flat_map(|(rows, shown)| rows.iter().rev().map(move |row| (row, shown)))
     }
 
     /// The pen's rendition, interned, re-using the cached id while the pen has not

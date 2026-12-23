@@ -172,10 +172,9 @@ fn a_style_sweep_mid_print_does_not_strand_the_pen() {
 }
 
 #[test]
-fn a_spent_style_table_degrades_without_losing_text() {
-    // The id space is a `u16`, so a child printing nothing but distinct truecolour
-    // renditions can exhaust it. The rule is then the one a spent `LinkId` space
-    // follows: the text is still there and still correct, it just draws unstyled.
+fn a_full_style_table_refuses_a_new_style_rather_than_wrapping_an_id() {
+    // The id space is a u16, so a child printing nothing but distinct truecolor
+    // renditions can fill it.
     let mut table = StyleTable::default();
     let style_for = |i: usize| Style {
         fg: Color::Rgb((i >> 16) as u8, (i >> 8) as u8, i as u8),
@@ -187,25 +186,143 @@ fn a_spent_style_table_degrades_without_losing_text() {
     assert_eq!(table.styles.len(), STYLE_LIMIT);
     // One past the end fails rather than wrapping an id or growing past the u16.
     assert_eq!(table.intern(style_for(STYLE_LIMIT)), None);
-    // The default costs no id at all, so it is still available on a full table — which
-    // is exactly what makes "draw it unstyled" a safe thing to fall back to.
+    // The default costs no id, so it is still available on a full table.
     assert_eq!(table.intern(Style::default()), Some(StyleId::DEFAULT));
+}
 
-    // And a screen whose table is spent still prints, in the default rendition.
-    //
-    // "Spent" means more than "full": a full table normally triggers a sweep, and a
-    // sweep that frees anything makes room. The state the fallback is for is a table
-    // full of *live* renditions, which the guard records so a child printing SGR into
-    // one does not buy a walk over every cell with each sequence.
-    let mut s = Screen::new(4, 2);
-    s.styles = table;
-    s.styles.swept_dry_at = Some((s.epoch, s.primary.evicted));
-    s.pen.fg = Color::Rgb(1, 2, 3);
-    assert_eq!(s.pen_style_id(), StyleId::DEFAULT);
-    feed(&mut s, b"ok");
-    assert_eq!(s.cell(0, 0).rune, 'o');
-    assert_eq!(s.cell(0, 1).rune, 'k');
-    assert_eq!(s.cell(0, 0).fg, Color::Default, "unstyled, not miscoloured");
+/// Print count lines of distinct truecolor cells, one rendition per cell, numbered on
+/// from first. Every line is full, so each one is a line of history.
+fn feed_distinct_colors(s: &mut Screen, first: usize, lines: usize) {
+    let (cols, _) = s.dimensions();
+    for line in 0..lines {
+        for col in 0..cols {
+            let Color::Rgb(r, g, b) = distinct_color(first + line * cols + col) else {
+                unreachable!("distinct_color is truecolor");
+            };
+            feed(s, format!("\x1b[38;2;{r};{g};{b}mx").as_bytes());
+        }
+        feed(s, b"\r\n");
+    }
+}
+
+fn distinct_color(n: usize) -> Color {
+    Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
+}
+
+#[test]
+fn a_full_style_table_colors_new_text_and_gives_up_the_oldest_history() {
+    // More distinct renditions than there are ids, every one of them live in history, as
+    // a run of truecolor pictures leaves behind. New text has to keep its color, and the
+    // lines furthest up the history pay for it, with their text intact.
+    const COLS: usize = 64;
+    let mut s = Screen::new(COLS, 4);
+    let lines = STYLE_LIMIT / COLS + 200;
+    feed_distinct_colors(&mut s, 0, lines);
+    assert!(
+        s.scrollback_len() < crate::grid::DEFAULT_SCROLLBACK,
+        "no line has aged out, so no rendition died on its own"
+    );
+
+    // Row 3 holds the cursor, so row 2 is the last line printed.
+    for col in 0..COLS {
+        let cell = s.cell(2, col);
+        assert_eq!(cell.rune, 'x');
+        assert_eq!(
+            cell.fg,
+            distinct_color((lines - 1) * COLS + col),
+            "col {col}"
+        );
+    }
+    s.scroll_view_to_top();
+    let oldest = s.view_cell(0, 0);
+    assert_eq!((oldest.rune, oldest.fg), ('x', Color::Default));
+}
+
+#[test]
+fn a_style_sweep_frees_a_quarter_of_the_ids_even_when_all_are_live() {
+    // The sweep walks every cell the screen holds, so it must buy many new renditions. One
+    // that kept every live rendition would free only what the last evicted line held, and
+    // the next line would need another.
+    let mut s = Screen::new(64, 4);
+    feed_distinct_colors(&mut s, 0, STYLE_LIMIT / 64);
+    let before = s.styles.styles.len();
+    assert!(before > STYLE_LIMIT - 64, "{before} live renditions");
+    s.collect_styles();
+    let free = STYLE_LIMIT - s.styles.styles.len();
+    assert!(free >= STYLE_LIMIT / 4, "a sweep freed {free} ids");
+}
+
+#[test]
+fn a_style_sweep_takes_from_history_before_either_screen() {
+    // History alone holds more renditions than a sweep keeps. The full-screen program on
+    // the alt screen and the shell's screen behind it keep every color.
+    const COLS: usize = 64;
+    let mut s = Screen::new(COLS, 4);
+    let lines = STYLE_LIMIT / COLS - 8;
+    feed_distinct_colors(&mut s, 0, lines);
+    feed(&mut s, b"\x1b[?1049h\x1b[H\x1b[38;2;200;1;2mvim");
+    s.collect_styles();
+
+    assert_eq!(s.cell(0, 0).fg, Color::Rgb(200, 1, 2));
+    feed(&mut s, b"\x1b[?1049l");
+    for row in 0..3 {
+        let first = (lines - 3 + row) * COLS;
+        assert_eq!(s.cell(row, 0).fg, distinct_color(first), "row {row}");
+    }
+    s.scroll_view_to_top();
+    assert_eq!(s.view_cell(0, 0).fg, Color::Default, "history paid");
+}
+
+#[test]
+fn a_style_sweep_keeps_the_newest_history_ahead_of_a_left_over_alt_screen() {
+    // A full-screen program that has exited leaves its last frame behind on the alt
+    // screen. Nobody sees that frame, so its colors must not cost the shell's screen or the
+    // newest history theirs.
+    const COLS: usize = 64;
+    const ROWS: usize = 64;
+    let mut s = Screen::new(COLS, ROWS);
+    feed(&mut s, b"\x1b[?1049h");
+    feed_distinct_colors(&mut s, 0, ROWS - 1);
+    feed(&mut s, b"\x1b[?1049l");
+    let first = COLS * ROWS;
+    let lines = (STYLE_LIMIT - first) / COLS;
+    feed_distinct_colors(&mut s, first, lines);
+    s.collect_styles();
+
+    // Three quarters of the ids is this many full lines, less one for the pen's own.
+    let colored = STYLE_LIMIT / 4 * 3 / COLS - 1;
+    for back in 1..=colored {
+        let line = lines - back;
+        let fg = s.abs_cell(AbsRow(line as u64), 0).fg;
+        assert_eq!(fg, distinct_color(first + line * COLS), "line {line}");
+    }
+}
+
+#[test]
+fn a_screen_with_more_styles_than_history_may_hold_keeps_every_color() {
+    // A picture on a very large grid, one rendition per cell, painted over from the top
+    // down as each frame of a video is. Every cell is in view, so a sweep partway through
+    // must not take color from the rows just drawn.
+    const COLS: usize = 400;
+    const ROWS: usize = 130;
+    const { assert!(COLS * ROWS > STYLE_LIMIT / 4 * 3) };
+    let mut s = Screen::new(COLS, ROWS);
+    feed(&mut s, b"\x1b[?1049h");
+    for frame in 0..3 {
+        let first = frame * COLS * ROWS;
+        feed(&mut s, b"\x1b[H");
+        feed_distinct_colors(&mut s, first, ROWS - 1);
+        for row in 0..ROWS - 1 {
+            for col in 0..COLS {
+                let expected = distinct_color(first + row * COLS + col);
+                assert_eq!(
+                    s.cell(row, col).fg,
+                    expected,
+                    "frame {frame} ({row}, {col})"
+                );
+            }
+        }
+    }
 }
 
 #[test]

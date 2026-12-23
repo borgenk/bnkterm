@@ -566,7 +566,7 @@ fn an_anchor_with_no_readable_target_leaves_its_text_plain() {
 #[test]
 fn refused_anchors_count_against_the_link_budgets() {
     // A refused anchor is stored like any other, so a stream of distinct long refused
-    // URIs meets the same byte budget and the same fruitless-sweep guard.
+    // URIs meets the same byte budget, and gives up its oldest to make room.
     let mut s = Screen::new(20, 2);
     let filler = "b".repeat(LINK_URL_MAX - 32);
     for i in 0..4000 {
@@ -579,15 +579,18 @@ fn refused_anchors_count_against_the_link_budgets() {
         s.links.bytes
     );
     assert!(s.links.targets.len() < 4000, "the budget stopped it");
-    assert!(s.links.swept_dry_at.is_some());
-
-    // An anchor that opens finds no room either, and its text prints plain.
-    feed(
-        &mut s,
-        &anchor(&format!("https://e.com/late/{filler}"), "late"),
+    assert_eq!(
+        anchor_verdict(&s, 0, 0),
+        Some(Verdict::Refused(Refusal::Scheme)),
+        "the newest is still shown as refused"
     );
-    assert_eq!(s.cell(1, 0).link, LinkId::NONE);
-    assert_eq!(s.link_at(1, 0, &mut LinkProbe::default()), None);
+
+    // An anchor that opens finds room after them.
+    let late = format!("https://e.com/late/{filler}");
+    feed(&mut s, &anchor(&late, "late"));
+    let mut probe = LinkProbe::default();
+    assert_eq!(s.link_at(1, 0, &mut probe), Some(((1, 0), (1, 3))));
+    assert_eq!(probe.url(), late);
 }
 
 #[test]
@@ -794,11 +797,10 @@ fn a_full_link_table_collects_dead_ids_and_keeps_linking() {
 
 #[test]
 fn the_link_table_is_bounded_in_bytes_and_not_only_in_count() {
-    // Capping the *count* is not a bound on memory, because the child picks the length
-    // too. A URL's only other limit is `OSC_MAX` (4096), and each is stored twice, so
-    // 65534 distinct ~4 KB URIs — one anchored cell each, all live, nothing for
-    // `collect_links` to reclaim — pin roughly 537 MB. That is forty times what the
-    // scrollback's own cells cost, from a child that merely prints.
+    // Capping the count is not a bound on memory, because the child picks the length
+    // too. A URL's only other limit is OSC_MAX (4096), and each is stored twice, so
+    // 65534 distinct ~4 KB URIs, one anchored cell each, take roughly 537 MB. That is
+    // forty times what the scrollback's own cells cost, from a child that merely prints.
     let mut s = Screen::new(20, 2);
 
     // A URL past the per-URL cap is not clickable, and does not grow the table at all.
@@ -818,34 +820,81 @@ fn the_link_table_is_bounded_in_bytes_and_not_only_in_count() {
     assert_eq!(probe.url(), big);
 
     // And the table's own byte budget holds against a stream of distinct long URLs,
-    // whatever the id space says. Every one of these is live (each has a cell, and the
-    // 2-row screen keeps scrolling them into a 10k-line history), so a sweep frees
-    // nothing and the budget is the only thing standing between the child and memory.
+    // whatever the id space says. Every one of these is live: each has a cell, and the
+    // 2-row screen keeps scrolling them into a history that never fills.
     let mut s = Screen::new(20, 2);
     let filler = "b".repeat(LINK_URL_MAX - 32);
+    let url = |i: usize| format!("https://e.com/{i}/{filler}");
     for i in 0..4000 {
-        feed(&mut s, &anchor(&format!("https://e.com/{i}/{filler}"), "z"));
+        feed(&mut s, &anchor(&url(i), "z"));
         feed(&mut s, b"\r\n");
+        assert!(
+            s.links.bytes <= LINK_BYTES_MAX,
+            "the table held {} bytes, past its {LINK_BYTES_MAX} budget",
+            s.links.bytes
+        );
     }
-    assert!(
-        s.links.bytes <= LINK_BYTES_MAX,
-        "the table held {} bytes, past its {LINK_BYTES_MAX} budget",
-        s.links.bytes
-    );
     assert!(
         s.links.targets.len() < 4000,
         "the budget, not the id space, is what stopped it"
     );
 
-    // And a full table does not buy a mark-and-sweep per anchor. Every intern past the
-    // budget fails, and each failure used to ask for a walk over every cell in both
-    // buffers — 800k cells, per 2 KB of child output. The guard records that a sweep
-    // came back empty and declines to repeat it until a row has aged out or the epoch
-    // has broken.
-    assert!(
-        s.links.swept_dry_at.is_some(),
-        "the table filled without the fruitless-sweep guard ever engaging"
+    // The newest link still works, and the oldest line gave its link up and kept its text.
+    assert_eq!(s.link_at(0, 0, &mut probe), Some(((0, 0), (0, 0))));
+    assert_eq!(probe.url(), url(3999));
+    s.scroll_view_to_top();
+    assert_eq!(s.view_cell(0, 0).rune, 'z');
+    assert_eq!(s.link_at(0, 0, &mut probe), None);
+}
+
+#[test]
+fn a_link_sweep_frees_a_quarter_of_the_table_even_when_all_are_live() {
+    // The sweep walks every cell the screen holds, so it must buy many new links, of ids
+    // and of bytes alike.
+    let mut s = Screen::new(64, 4);
+    for i in 0..LINK_LIMIT {
+        feed(&mut s, &anchor(&format!("https://e.com/{i}"), "x"));
+    }
+    assert_eq!(s.links.targets.len(), LINK_LIMIT);
+    s.collect_links();
+    let free = LINK_LIMIT - s.links.targets.len();
+    assert!(free >= LINK_LIMIT / 4, "a sweep freed {free} ids");
+
+    // Long URLs spend the bytes on a few thousand cells, so an ordinary screen can cite the
+    // whole budget with no help from history.
+    let filler = "b".repeat(LINK_URL_MAX - 32);
+    let count = LINK_BYTES_MAX / (2 * LINK_URL_MAX);
+    for rows in [4, count / 64 + 1] {
+        let mut s = Screen::new(64, rows);
+        for i in 0..count {
+            feed(&mut s, &anchor(&format!("https://e.com/{i}/{filler}"), "x"));
+        }
+        assert!(s.links.bytes > LINK_BYTES_MAX - LINK_BYTES_MAX / 16);
+        s.collect_links();
+        let free = LINK_BYTES_MAX - s.links.bytes;
+        assert!(
+            free >= LINK_BYTES_MAX / 4,
+            "a sweep freed {free} bytes on {rows} rows"
+        );
+    }
+}
+
+#[test]
+fn an_anchor_held_only_by_a_saved_cursor_survives_a_sweep() {
+    // DECSC inside an anchor with nothing printed under it yet: no cell cites the link, and
+    // the text printed after DECRC still has to lead to it.
+    let url = "https://example.com/saved";
+    let mut s = Screen::new(20, 2);
+    feed(
+        &mut s,
+        format!("\x1b]8;;{url}\x1b\\\x1b7\x1b]8;;\x1b\\").as_bytes(),
     );
+    s.collect_links();
+    feed(&mut s, b"\x1b8x");
+
+    let mut probe = LinkProbe::default();
+    assert_eq!(s.link_at(0, 0, &mut probe), Some(((0, 0), (0, 0))));
+    assert_eq!(probe.url(), url);
 }
 
 #[test]

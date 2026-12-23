@@ -65,70 +65,47 @@ impl Screen {
         };
     }
 
-    /// The id for `url`, collecting dead ids first if the table has filled up. Falling
-    /// all the way through to [`LinkId::NONE`] means 65534 *live* links are on screen
-    /// and in scrollback at once, at which point the newest simply is not clickable —
-    /// a degradation, never a failure, and the text still reads.
+    /// The id for url, sweeping for room if the table has filled up. A URL over
+    /// LINK_URL_MAX is never stored: its text prints with no link.
     pub(super) fn intern_link(&mut self, url: &str) -> LinkId {
-        // Too long to ever store: turned away here rather than in the table, because
-        // failing there would send us through a full mark-and-sweep over every cell in
-        // both buffers to make room that no amount of collecting can make.
+        // The table checks its totals, not the length of one URL.
         if url.len() > LINK_URL_MAX {
             return LinkId::NONE;
         }
         if let Some(id) = self.links.intern(url, &self.hostname) {
             return id;
         }
-        // The table is full, of ids or of bytes. A sweep is worth doing once — and worth
-        // *not* repeating until something could have died since, or a child printing
-        // anchors into a full table buys a walk over every cell in both buffers with
-        // each one. See `LinkTable::swept_dry_at`.
-        let grid_at = (self.epoch, self.primary.evicted);
-        if self.links.swept_dry_at == Some(grid_at) {
-            return LinkId::NONE;
-        }
         self.collect_links();
-        match self.links.intern(url, &self.hostname) {
-            Some(id) => id,
-            None => {
-                self.links.swept_dry_at = Some(grid_at);
-                LinkId::NONE
-            }
-        }
+        self.links.intern(url, &self.hostname).unwrap_or_default()
     }
 
-    /// Reclaim the ids of hyperlinks no cell carries any more.
+    /// Make room in a full link table: drop the links no cell carries any more, and past
+    /// what LINK_KEEP and LINK_BYTES_KEEP allow, those only the oldest cells carry. Their
+    /// text stays, and is no longer an anchor.
     ///
     /// Links die when the cells citing them do: scrollback evicts its oldest rows, the
-    /// alt screen is thrown away wholesale on exit, an erase blanks a line. Without
-    /// this, a session that prints an unbounded stream of *distinct* links (an
-    /// `ls --hyperlink` of a large tree, run again and again) would burn through the
-    /// `u16` id space and quietly stop linking anything until the terminal restarted.
+    /// alt screen is thrown away wholesale on exit, an erase blanks a line. A session that
+    /// prints an unbounded stream of distinct links (an ls --hyperlink of a large tree,
+    /// run again and again) depends on this to keep linking.
     ///
-    /// A textbook mark-and-sweep, run only when [`LinkTable::intern`] reports the table
-    /// full — so the walk over every cell is an *event*, once per 65534 distinct links,
-    /// and never a per-frame cost. The roots are every cell in both buffers (visible
-    /// and scrollback) plus the pen and both saved cursors, because an anchor can be
-    /// open with no text printed under it yet.
+    /// The pen and both saved cursors are kept first, because an anchor can be open with no
+    /// text printed under it yet.
     pub(super) fn collect_links(&mut self) {
-        // `live[i]` speaks for `LinkId(i)`; slot 0 is `LinkId::NONE` and is never a URL.
-        let mut live = vec![false; self.links.targets.len() + 1];
-        let mark = |id: LinkId, live: &mut Vec<bool>| {
-            if let Some(slot) = live.get_mut(usize::from(id.0)) {
-                *slot = true;
-            }
-        };
-        for buf in [&self.primary, &self.alt] {
-            for row in buf.scrollback.iter().chain(buf.lines.iter()) {
-                for cell in &row.cells {
-                    mark(cell.link, &mut live);
-                }
-            }
-            if let Some(saved) = &buf.saved {
-                mark(saved.pen.link, &mut live);
-            }
-        }
-        mark(self.pen.link, &mut live);
+        let (mut held, mut bytes) = (0, 0);
+        let saved = [&self.primary, &self.alt]
+            .into_iter()
+            .filter_map(|buf| buf.saved.as_ref())
+            .map(|saved| saved.pen.link.0);
+        let live = self.newest_live(
+            self.links.targets.len(),
+            std::iter::once(self.pen.link.0).chain(saved),
+            |cell| cell.link.0,
+            |id, shown| {
+                held += 1;
+                bytes += self.links.get(LinkId(id)).map_or(0, |t| link_cost(&t.url));
+                LINK_KEEP.allows(held, shown) && bytes <= LINK_BYTES_KEEP
+            },
+        );
 
         let remap = self.links.compact(&live);
         let renumber = |id: LinkId| {

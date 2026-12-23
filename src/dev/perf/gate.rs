@@ -261,6 +261,13 @@ fn measure() -> Result<Vec<Sample>> {
         stream_scenario("grid_prompts", &prompt_chunk, 128),
         stream_scenario("grid_zalgo", &zalgo_chunk, 8),
         stream_scenario("grid_newline_bg", &newline_bg_chunk, 128),
+        sweep_scenario("grid_style_sweep", |n| {
+            let [_, r, g, b] = n.to_be_bytes();
+            format!("\x1b[38;2;{r};{g};{b}mx")
+        }),
+        sweep_scenario("grid_link_sweep", |n| {
+            format!("\x1b]8;;https://example.com/{n:06}\x1b\\x")
+        }),
         frame_tabbar_scenario()?,
         frame_damage_scenario(),
         frame_damage_scroll_scenario(),
@@ -777,6 +784,57 @@ fn stream_scenario(name: &'static str, chunk: &[u8], iters: u64) -> Sample {
     warm(&mut parser, &mut screen, chunk);
     let (ns, allocs, instructions) = best_of(GATE_ROUNDS, iters, || {
         parser.advance_bytes(&mut screen, chunk);
+        screen.cursor() // an observable result, so the work is not elided
+    });
+    Sample {
+        name,
+        ns,
+        allocs,
+        instructions,
+    }
+}
+
+/// Lines one op of a sweep scenario prints, each a full row of new entries. The
+/// COUNTED_OPS together print most of a table's worth, so they count several sweeps.
+const SWEEP_LINES: usize = 8;
+
+/// Print cells that each carry an entry of their own into a full intern table, with a full
+/// scrollback behind it. The caller gives the bytes of cell n, which name a rendition or a
+/// link no other n names. Every entry printed is live in history, so the table never
+/// empties on its own, and a sweep walks the whole ring to make room.
+///
+/// The ops cycle through twice as many entries as a table holds, so an entry has left the
+/// table by the time it comes around again. The counted ops start half a cycle in, past the
+/// entries a table that never let go of its first ones would still hold.
+fn sweep_scenario(name: &'static str, entry: impl Fn(u32) -> String) -> Sample {
+    let per_op = BENCH_COLS * SWEEP_LINES;
+    let ops = (2 * usize::from(u16::MAX)).div_ceil(per_op);
+    let mut next = 0u32;
+    let chunks: Vec<Vec<u8>> = (0..ops)
+        .map(|_| {
+            let mut chunk = Vec::new();
+            for _ in 0..SWEEP_LINES {
+                for _ in 0..BENCH_COLS {
+                    chunk.extend_from_slice(entry(next).as_bytes());
+                    next += 1;
+                }
+                chunk.extend_from_slice(b"\r\n");
+            }
+            chunk
+        })
+        .collect();
+
+    let mut screen = Screen::new(BENCH_COLS, BENCH_ROWS);
+    let mut parser = Parser::new();
+    parser.advance_bytes(&mut screen, &b"\n".repeat(crate::grid::DEFAULT_SCROLLBACK));
+    let mut stream = chunks.iter().cycle();
+    for chunk in stream.by_ref().take(ops + ops / 2) {
+        parser.advance_bytes(&mut screen, chunk);
+    }
+    let (ns, allocs, instructions) = best_of(GATE_ROUNDS, 64, || {
+        if let Some(chunk) = stream.next() {
+            parser.advance_bytes(&mut screen, chunk);
+        }
         screen.cursor() // an observable result, so the work is not elided
     });
     Sample {
