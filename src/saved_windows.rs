@@ -24,28 +24,29 @@
 //! ```text
 //!   window file                                  screen file
 //!   0       "BNKW"                               0    "BNKS"
-//!   4       u8   version, 2                      4    u8   version, 1
+//!   4       u8   version, 3                      4    u8   version, 1
 //!   5       u8   0                               5    u8   0
 //!   6       u16  the tab showing                 6    u16  columns
 //!   8       u16  tabs, n                         8    u16  rows
 //!   10      n x (u32 screen,                     10   the rows, as the escape
 //!                u16 path length,                     sequences that rebuild them
-//!                u16 command length)
-//!   10+8n   each tab's path, then its command, back to back
+//!                u16 command length,
+//!                u128 id)
+//!   10+24n  each tab's path, then its command, back to back
 //! ```
 //!
 //! A tab with an empty path is one whose directory was not known, one with an empty
-//! command has none, and screen 0 is no screen. A command is laid out as
-//! program_resume::Command keeps it. A window file of version 1, which has no command
-//! lengths, is read as if each were 0. A file with the right magic and a version this one
-//! does not read is left for the version that wrote it. Any other file that does not read
-//! is removed.
+//! command has none, screen 0 is no screen and id 0 no id. A command is laid out as
+//! program_resume::Command keeps it. A window file of version 2 has no ids and one of
+//! version 1 no command lengths either, and each is read as if they were 0. A file with
+//! the right magic and a version this one does not read is left for the version that wrote
+//! it. Any other file that does not read is removed.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU128};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -58,9 +59,10 @@ const WINDOW_MAGIC: &[u8; 4] = b"BNKW";
 const SCREEN_MAGIC: &[u8; 4] = b"BNKS";
 
 /// The layout of the window file this version writes. A change takes a new number.
-const WINDOW_VERSION: u8 = 2;
+const WINDOW_VERSION: u8 = 3;
 
-/// The window file of the version before, which it still reads.
+/// The window files of the versions before, which it still reads.
+const WINDOW_VERSION_2: u8 = 2;
 const WINDOW_VERSION_1: u8 = 1;
 
 /// The layout of the screen file this version writes and reads. A change takes a new
@@ -68,7 +70,8 @@ const WINDOW_VERSION_1: u8 = 1;
 const SCREEN_VERSION: u8 = 1;
 
 const WINDOW_HEADER: usize = 10;
-const TAB_ENTRY: usize = 8;
+const TAB_ENTRY: usize = 24;
+const TAB_ENTRY_2: usize = 8;
 const TAB_ENTRY_1: usize = 6;
 const SCREEN_HEADER: usize = 10;
 
@@ -145,6 +148,32 @@ impl fmt::Display for ScreenKey {
     }
 }
 
+/// The variable a tab's shell finds its TabUid in, for as long as the tab is one that
+/// comes back.
+pub const TAB_ID_VAR: &str = "BNKTERM_TAB_ID";
+
+/// Which tab, among all there have been: 128 random bits a tab is given when it first
+/// opens and has again each time it is reopened, so what a shell keeps under it is found
+/// by that tab and by no later one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabUid(NonZeroU128);
+
+impl TabUid {
+    /// An id no tab has had.
+    pub fn generate() -> io::Result<Self> {
+        let bits = u128::from_le_bytes(crate::shell_integration::random_bytes()?);
+        NonZeroU128::new(bits)
+            .map(Self)
+            .ok_or_else(|| io::Error::other("the random source gave only zeros"))
+    }
+}
+
+impl fmt::Display for TabUid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
 /// Why a saved file could not be used.
 #[derive(Debug)]
 pub enum Unreadable {
@@ -169,6 +198,8 @@ impl fmt::Display for Unreadable {
 /// One tab of a saved window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SavedTab<'a> {
+    /// Which tab it is, if it was given an id.
+    pub uid: Option<TabUid>,
     /// Its saved screen, if one was saved.
     pub screen: Option<ScreenKey>,
     /// The absolute directory its shell was in, or None when that was not known.
@@ -222,6 +253,8 @@ impl SavedWindow {
             bytes.extend_from_slice(&screen.to_le_bytes());
             push_u16(&mut bytes, path(tab).len());
             push_u16(&mut bytes, command(tab).len());
+            let uid = tab.uid.map_or(0, |uid| uid.0.get());
+            bytes.extend_from_slice(&uid.to_le_bytes());
         }
         for tab in tabs {
             bytes.extend_from_slice(path(tab));
@@ -231,15 +264,20 @@ impl SavedWindow {
     }
 
     /// The window bytes hold, checked whole: the lengths must add up to the size, every
-    /// path must be absolute, every command must read, no two tabs may share a screen, and
-    /// the tab showing must be one of them.
+    /// path must be absolute, every command must read, no two tabs may share a screen or
+    /// an id, and the tab showing must be one of them.
     pub fn decode(bytes: Vec<u8>) -> Result<Self, Unreadable> {
         if bytes.get(..4) != Some(WINDOW_MAGIC) {
             return Err(Unreadable::Damaged);
         }
         let bytes = match bytes.get(4) {
             Some(&WINDOW_VERSION) => bytes,
-            Some(&WINDOW_VERSION_1) => from_version_1(&bytes).ok_or(Unreadable::Damaged)?,
+            Some(&WINDOW_VERSION_2) => {
+                from_older::<TAB_ENTRY_2>(&bytes).ok_or(Unreadable::Damaged)?
+            }
+            Some(&WINDOW_VERSION_1) => {
+                from_older::<TAB_ENTRY_1>(&bytes).ok_or(Unreadable::Damaged)?
+            }
             _ => return Err(Unreadable::OtherVersion),
         };
         let window = Self { bytes };
@@ -256,8 +294,8 @@ impl SavedWindow {
             .0
             .iter()
             .map(|entry| {
-                let (_, path, command) = tab_entry(entry);
-                path + command
+                let entry = tab_entry(entry);
+                entry.path_len + entry.command_len
             })
             .sum();
         let well_formed = self.bytes.get(5) == Some(&0)
@@ -268,16 +306,23 @@ impl SavedWindow {
             return None;
         }
         let mut screens = HashSet::new();
+        let mut uids = HashSet::new();
         let mut at = table_end;
         for entry in entries.as_chunks::<TAB_ENTRY>().0 {
-            let (screen, path_len, command_len) = tab_entry(entry);
+            let TabEntry {
+                screen,
+                path_len,
+                command_len,
+                uid,
+            } = tab_entry(entry);
             let path = self.bytes.get(at..at + path_len)?;
             let command = self.bytes.get(at + path_len..at + path_len + command_len)?;
             at += path_len + command_len;
             let path_ok = path.is_empty() || valid_path(path);
             let command_ok = command.is_empty() || CommandRef::new(command).is_some();
-            let screen_ok = screen == 0 || screens.insert(screen);
-            if !path_ok || !command_ok || !screen_ok {
+            let screen_ok = screen.is_none_or(|screen| screens.insert(screen));
+            let uid_ok = uid.is_none_or(|uid| uids.insert(uid));
+            if !path_ok || !command_ok || !screen_ok || !uid_ok {
                 return None;
             }
         }
@@ -302,7 +347,12 @@ impl SavedWindow {
             .unwrap_or_default();
         let mut at = WINDOW_HEADER + count * TAB_ENTRY;
         table.as_chunks::<TAB_ENTRY>().0.iter().map(move |entry| {
-            let (screen, path_len, command_len) = tab_entry(entry);
+            let TabEntry {
+                screen,
+                path_len,
+                command_len,
+                uid,
+            } = tab_entry(entry);
             let path = self.bytes.get(at..at + path_len).unwrap_or_default();
             let command = self
                 .bytes
@@ -310,7 +360,8 @@ impl SavedWindow {
                 .unwrap_or_default();
             at += path_len + command_len;
             SavedTab {
-                screen: NonZeroU32::new(screen).map(ScreenKey),
+                uid,
+                screen,
                 dir: (!path.is_empty()).then(|| Path::new(std::ffi::OsStr::from_bytes(path))),
                 command: CommandRef::new(command),
             }
@@ -329,29 +380,39 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<usize> {
     Some(usize::from(u16::from_le_bytes(*field)))
 }
 
-/// A tab's entry in the table: its screen, the length of its path and the length of its
-/// command.
-fn tab_entry(&[s0, s1, s2, s3, p0, p1, c0, c1]: &[u8; TAB_ENTRY]) -> (u32, usize, usize) {
-    (
-        u32::from_le_bytes([s0, s1, s2, s3]),
-        usize::from(u16::from_le_bytes([p0, p1])),
-        usize::from(u16::from_le_bytes([c0, c1])),
-    )
+/// A tab's entry in the table, read.
+struct TabEntry {
+    screen: Option<ScreenKey>,
+    path_len: usize,
+    command_len: usize,
+    uid: Option<TabUid>,
 }
 
-/// A window file of version 1 laid out as this version reads it: each tab's entry given a
-/// command length of 0. None when its table does not fit in it.
-fn from_version_1(bytes: &[u8]) -> Option<Vec<u8>> {
+fn tab_entry(entry: &[u8; TAB_ENTRY]) -> TabEntry {
+    let &[s0, s1, s2, s3, p0, p1, c0, c1, ref uid @ ..] = entry;
+    TabEntry {
+        screen: NonZeroU32::new(u32::from_le_bytes([s0, s1, s2, s3])).map(ScreenKey),
+        path_len: usize::from(u16::from_le_bytes([p0, p1])),
+        command_len: usize::from(u16::from_le_bytes([c0, c1])),
+        uid: NonZeroU128::new(u128::from_le_bytes(*uid)).map(TabUid),
+    }
+}
+
+/// A window file of an older version, whose entries are ENTRY bytes, laid out as this
+/// version reads it. Each version added fields to the end of an entry, so the ones an
+/// older file lacks are filled in as 0. None when its table does not fit in it.
+fn from_older<const ENTRY: usize>(bytes: &[u8]) -> Option<Vec<u8>> {
     let count = u16_at(bytes, 8)?;
-    let table_end = WINDOW_HEADER.checked_add(count.checked_mul(TAB_ENTRY_1)?)?;
+    let table_end = WINDOW_HEADER.checked_add(count.checked_mul(ENTRY)?)?;
     let table = bytes.get(WINDOW_HEADER..table_end)?;
-    let mut upgraded = Vec::with_capacity(bytes.len() + 2 * count);
+    let missing = TAB_ENTRY.saturating_sub(ENTRY);
+    let mut upgraded = Vec::with_capacity(bytes.len() + missing * count);
     upgraded.extend_from_slice(WINDOW_MAGIC);
     upgraded.push(WINDOW_VERSION);
     upgraded.extend_from_slice(bytes.get(5..WINDOW_HEADER)?);
-    for entry in table.as_chunks::<TAB_ENTRY_1>().0 {
+    for entry in table.as_chunks::<ENTRY>().0 {
         upgraded.extend_from_slice(entry);
-        upgraded.extend_from_slice(&[0, 0]);
+        upgraded.resize(upgraded.len() + missing, 0);
     }
     upgraded.extend_from_slice(bytes.get(table_end..)?);
     Some(upgraded)
@@ -910,10 +971,15 @@ mod tests {
         ScreenKey(NonZeroU32::new(n).expect("not zero"))
     }
 
+    fn uid(n: u128) -> TabUid {
+        TabUid(NonZeroU128::new(n).expect("not zero"))
+    }
+
     fn window(dirs: &[Option<&str>], active: usize) -> SavedWindow {
         let tabs: Vec<_> = dirs
             .iter()
             .map(|dir| SavedTab {
+                uid: None,
                 screen: None,
                 dir: dir.map(Path::new),
                 command: None,
@@ -951,6 +1017,7 @@ mod tests {
         let tabs: Vec<_> = keys
             .iter()
             .map(|&n| SavedTab {
+                uid: None,
                 screen: Some(key(n)),
                 dir: None,
                 command: None,
@@ -992,16 +1059,19 @@ mod tests {
         let command = Command::new("/home/user/projects", &args).expect("a command");
         let tabs = [
             SavedTab {
+                uid: Some(uid(1)),
                 screen: Some(key(3)),
                 dir: Some(Path::new("/home/user/projects")),
                 command: None,
             },
             SavedTab {
+                uid: None,
                 screen: None,
                 dir: Some(Path::new(odd)),
                 command: None,
             },
             SavedTab {
+                uid: Some(uid(u128::MAX)),
                 screen: Some(key(9)),
                 dir: None,
                 command: Some(command.view()),
@@ -1023,11 +1093,13 @@ mod tests {
         let long = format!("/{}", "a".repeat(PATH_MAX));
         let tabs = [
             SavedTab {
+                uid: None,
                 screen: None,
                 dir: Some(Path::new(&long)),
                 command: None,
             },
             SavedTab {
+                uid: None,
                 screen: None,
                 dir: Some(Path::new("relative")),
                 command: None,
@@ -1053,6 +1125,7 @@ mod tests {
         let good = SavedWindow::encode(
             0,
             &[SavedTab {
+                uid: None,
                 screen: Some(key(1)),
                 dir: Some(Path::new("/a")),
                 command: None,
@@ -1089,6 +1162,7 @@ mod tests {
         let two = SavedWindow::encode(
             0,
             &[SavedTab {
+                uid: None,
                 screen: Some(key(4)),
                 dir: None,
                 command: None,
@@ -1096,12 +1170,22 @@ mod tests {
         )
         .expect("two tabs");
         assert!(damaged(two.bytes), "two tabs sharing one screen");
+        let two = SavedWindow::encode(
+            0,
+            &[SavedTab {
+                uid: Some(uid(4)),
+                ..SavedTab::default()
+            }; 2],
+        )
+        .expect("two tabs");
+        assert!(damaged(two.bytes), "two tabs sharing one id");
 
         let args = ["ls".to_string()];
         let command = Command::new("/", &args).expect("a command");
         let with_command = SavedWindow::encode(
             0,
             &[SavedTab {
+                uid: None,
                 screen: None,
                 dir: None,
                 command: Some(command.view()),
@@ -1119,6 +1203,45 @@ mod tests {
     }
 
     #[test]
+    fn a_window_saved_before_tabs_had_ids_reads_without_them() {
+        // Version 2: no ids in the table.
+        let args = ["ls".to_string()];
+        let command = Command::new("/", &args).expect("a command");
+        let command_bytes = command.view().bytes();
+        let command_len = u16::try_from(command_bytes.len()).expect("short");
+        let mut second = b"BNKW\x02\x00\x01\x00\x02\x00".to_vec();
+        second.extend_from_slice(&[3, 0, 0, 0, 2, 0, 0, 0]);
+        second.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        second.extend_from_slice(&command_len.to_le_bytes());
+        second.extend_from_slice(b"/a");
+        second.extend_from_slice(command_bytes);
+        let read = SavedWindow::decode(second.clone()).expect("reads");
+        assert_eq!(read.active(), 1);
+        assert_eq!(
+            read.tabs().collect::<Vec<_>>(),
+            [
+                SavedTab {
+                    uid: None,
+                    screen: Some(key(3)),
+                    dir: Some(Path::new("/a")),
+                    command: None,
+                },
+                SavedTab {
+                    command: Some(command.view()),
+                    ..SavedTab::default()
+                },
+            ]
+        );
+        assert!(
+            matches!(
+                SavedWindow::decode(second[..second.len() - 1].to_vec()),
+                Err(Unreadable::Damaged)
+            ),
+            "cut short"
+        );
+    }
+
+    #[test]
     fn a_window_saved_before_tabs_had_commands_reads_without_them() {
         // Version 1: no command lengths in the table.
         let mut first = b"BNKW\x01\x00\x01\x00\x02\x00".to_vec();
@@ -1132,6 +1255,7 @@ mod tests {
             tabs,
             [
                 SavedTab {
+                    uid: None,
                     screen: Some(key(3)),
                     dir: Some(Path::new("/a")),
                     command: None,
@@ -1197,6 +1321,7 @@ mod tests {
         let scratch = ScratchDir::new("saved-nearest");
         let gone = scratch.path().join("gone/deeper");
         let tab = SavedTab {
+            uid: None,
             screen: None,
             dir: Some(&gone),
             command: None,
@@ -1285,6 +1410,7 @@ mod tests {
         // Where the first screen goes, a directory no file can be renamed over.
         fs::create_dir(store.screen(id, key(1))).expect("in the way");
         let tabs = [("/a", 1), ("/b", 2)].map(|(dir, n)| SavedTab {
+            uid: None,
             screen: Some(key(n)),
             dir: Some(Path::new(dir)),
             command: None,
@@ -1377,6 +1503,7 @@ mod tests {
         let saver = Saver::start(claim, None).expect("saving");
         saver.screen(key(1), Some(screen("secret")));
         let tab = SavedTab {
+            uid: None,
             screen: Some(key(1)),
             dir: None,
             command: None,

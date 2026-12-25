@@ -35,9 +35,11 @@ use crate::platform::freetype::Fonts;
 use crate::platform::host::Hostname;
 use crate::platform::verdict::Refusal;
 use crate::program_resume::CommandPattern;
-use crate::pty::{Launch, ZombieChild};
+use crate::pty::{Launch, Target, ZombieChild};
 use crate::render::display::DisplayList;
-use crate::saved_windows::{SavedScreen, SavedScreens, SavedTab, SavedWindow, ScreenKey};
+use crate::saved_windows::{
+    SavedScreen, SavedScreens, SavedTab, SavedWindow, ScreenKey, TAB_ID_VAR, TabUid,
+};
 use crate::shell_integration::Shell;
 use crate::tab_bar::{self, BarGeom, Lift, Marker, Slot, TabLabel};
 
@@ -57,6 +59,8 @@ struct TabEntry {
     core: TerminalCore,
     /// Which saved screen is this tab's, for as long as it is open.
     screen: ScreenKey,
+    /// Which tab this is each time it is reopened, in a window that is saved.
+    uid: Option<TabUid>,
 }
 
 /// What changed in the tabs as saved since the window last asked.
@@ -131,6 +135,9 @@ pub(super) struct Tabs {
     saved_changes: SavedChanges,
     /// The saved screen the next tab opened takes.
     next_screen: ScreenKey,
+    /// Whether every tab gets an id it is reopened with, as the tabs of a window that is
+    /// saved do.
+    lasting: bool,
     /// Whether every tab keeps what its programs report would start them again, as the
     /// tabs of a window that is saved do.
     keep_commands: bool,
@@ -171,6 +178,7 @@ impl Tabs {
             outbox: Vec::new(),
             saved_changes: SavedChanges::default(),
             next_screen: ScreenKey::FIRST,
+            lasting: false,
             keep_commands: false,
             shell: None,
             unasked: Vec::new(),
@@ -178,8 +186,43 @@ impl Tabs {
         core.set_hostname(tabs.hostname.clone());
         let id = tabs.allocate_id();
         let screen = tabs.allocate_screen();
-        tabs.entries.push(TabEntry { id, core, screen });
+        tabs.entries.push(TabEntry {
+            id,
+            core,
+            screen,
+            uid: None,
+        });
         tabs
+    }
+
+    /// Give every tab whose shell starts from here on an id it is reopened with, told to
+    /// its shell.
+    pub(super) fn keep_ids(&mut self) {
+        self.lasting = true;
+    }
+
+    /// The id of a tab whose shell is about to start: the one it was saved with, or a new
+    /// one. None when tabs get none, whatever it was saved with.
+    fn uid_or_new(&self, saved: Option<TabUid>) -> Option<TabUid> {
+        if !self.lasting {
+            return None;
+        }
+        saved.or_else(|| {
+            TabUid::generate()
+                .map_err(|error| eprintln!("bnkterm: a tab gets no id: {error}"))
+                .ok()
+        })
+    }
+
+    /// How a tab's shell starts: the session's launch, with the tab's id when it has one.
+    /// A shell on the Flatpak host is not told it.
+    fn launch_for(&self, uid: Option<TabUid>) -> Launch {
+        match uid {
+            Some(uid) if self.launch.target() == Target::Local => {
+                self.launch.with_var(TAB_ID_VAR, &uid.to_string())
+            }
+            _ => self.launch.clone(),
+        }
     }
 
     /// Keep what the programs in every tab opened from here on report would start them
@@ -198,10 +241,11 @@ impl Tabs {
     /// is given. Later tabs get theirs from open; both go through the session's launch,
     /// which is why neither caller has to know them.
     pub(super) fn spawn_active_shell(&mut self, dir: Option<&Path>) -> Result<(usize, usize)> {
-        let dims =
-            self.entries[self.active]
-                .core
-                .spawn_shell(&self.launch, dir, self.keep_commands)?;
+        let uid = self.uid_or_new(self.entries[self.active].uid);
+        let launch = self.launch_for(uid);
+        let entry = &mut self.entries[self.active];
+        let dims = entry.core.spawn_shell(&launch, dir, self.keep_commands)?;
+        entry.uid = uid;
         self.saved_changes.tabs = true;
         Ok(dims)
     }
@@ -210,8 +254,8 @@ impl Tabs {
     /// in tabs opened beside it, each in its directory and, given screens, showing what it
     /// showed, and show the tab that was showing. A tab saved with a command starts in the
     /// command's directory and types the command in at its first prompt. Every tab keeps
-    /// its saved screen. A later tab whose shell cannot start is left out and said so; the
-    /// first one's error is the window's, as for a window opened fresh.
+    /// its saved screen and its id. A later tab whose shell cannot start is left out and
+    /// said so; the first one's error is the window's, as for a window opened fresh.
     pub(super) fn reopen(
         &mut self,
         saved: &SavedWindow,
@@ -230,6 +274,7 @@ impl Tabs {
         let (dir, prepare) = self.reopening(&first, screens);
         if let Some(entry) = self.entries.get_mut(self.active) {
             entry.screen = first_key;
+            entry.uid = first.uid;
             prepare(&mut entry.core);
         }
         let dims = self.spawn_active_shell(dir)?;
@@ -237,7 +282,7 @@ impl Tabs {
         for tab in tabs {
             let screen = tab.screen.unwrap_or_else(|| self.allocate_screen());
             let (dir, prepare) = self.reopening(&tab, screens);
-            let id = self.open_as(geom, window_focused, dir, screen, prepare);
+            let id = self.open_as(geom, window_focused, dir, screen, tab.uid, prepare);
             if let Err(error) = &id {
                 eprintln!("bnkterm: could not reopen a tab: {error}");
             }
@@ -286,14 +331,15 @@ impl Tabs {
         (dir, prepare)
     }
 
-    /// The tabs as they are saved: each shell's directory in order, the tab showing, the
-    /// command each tab's program reported, and with screens, the screen each tab's is
-    /// saved as. None with no tab.
+    /// The tabs as they are saved: each tab's id and its shell's directory in order, the
+    /// tab showing, the command each tab's program reported, and with screens, the screen
+    /// each tab's is saved as. None with no tab.
     pub(super) fn saved(&self, screens: bool) -> Option<SavedWindow> {
         let tabs: Vec<_> = self
             .entries
             .iter()
             .map(|entry| SavedTab {
+                uid: entry.uid,
                 screen: screens.then_some(entry.screen),
                 dir: entry.core.saved_dir(),
                 command: entry.core.saved_command(),
@@ -372,24 +418,26 @@ impl Tabs {
         dir: Option<&Path>,
     ) -> Result<TabId> {
         let screen = self.allocate_screen();
-        self.open_as(geom, window_focused, dir, screen, |_| {})
+        self.open_as(geom, window_focused, dir, screen, None, |_| {})
     }
 
-    /// Open, as the tab whose saved screen is screen, with its core given what prepare
-    /// gives it before its shell starts.
+    /// Open, as the tab whose saved screen is screen and whose id is uid, or a new one when
+    /// it has none, with its core given what prepare gives it before its shell starts.
     fn open_as(
         &mut self,
         geom: TerminalGeometry,
         window_focused: bool,
         dir: Option<&Path>,
         screen: ScreenKey,
+        uid: Option<TabUid>,
         prepare: impl FnOnce(&mut TerminalCore),
     ) -> Result<TabId> {
         let mut core = TerminalCore::new(false, geom);
         core.set_theme(Rc::clone(&self.theme));
         core.set_hostname(self.hostname.clone());
         prepare(&mut core);
-        if let Err(error) = core.spawn_shell(&self.launch, dir, self.keep_commands) {
+        let uid = self.uid_or_new(uid);
+        if let Err(error) = core.spawn_shell(&self.launch_for(uid), dir, self.keep_commands) {
             if let Some(child) = core.into_child() {
                 self.reaping.push(child);
             }
@@ -403,7 +451,12 @@ impl Tabs {
             self.active_mut().acknowledge_program_status();
         }
         let id = self.allocate_id();
-        self.entries.push(TabEntry { id, core, screen });
+        self.entries.push(TabEntry {
+            id,
+            core,
+            screen,
+            uid,
+        });
         // A drag holds the active tab, which the new one replaces.
         self.drag = None;
         self.active = self.entries.len() - 1;
@@ -424,7 +477,12 @@ impl Tabs {
         core.feed_test_bytes(format!("\x1b]2;{title}\x07").as_bytes());
         let id = self.allocate_id();
         let screen = self.allocate_screen();
-        self.entries.push(TabEntry { id, core, screen });
+        self.entries.push(TabEntry {
+            id,
+            core,
+            screen,
+            uid: None,
+        });
         self.bar_dirty = true;
         self.rebuild_bar();
     }
@@ -1257,6 +1315,7 @@ mod tests {
                 id,
                 core: core(true, 80, 24),
                 screen,
+                uid: None,
             });
         }
         tabs
@@ -2187,16 +2246,19 @@ mod tests {
         saver.screen(screen_key(2), shown("earlier in the gone one\r\n"));
         let tabs = [
             SavedTab {
+                uid: None,
                 screen: Some(screen_key(4)),
                 dir: Some(&a),
                 command: None,
             },
             SavedTab {
+                uid: None,
                 screen: None,
                 dir: Some(&b),
                 command: None,
             },
             SavedTab {
+                uid: None,
                 screen: Some(screen_key(2)),
                 dir: Some(&gone),
                 command: None,
@@ -2265,6 +2327,55 @@ mod tests {
                 .all(|tab| tab.screen.is_none()),
             "no screen is named when screens are not saved"
         );
+    }
+
+    #[test]
+    fn a_reopened_tabs_shell_is_told_the_id_it_had_and_a_new_one_another() {
+        const SAY_ID: &str = r#"echo "id ${BNKTERM_TAB_ID-unset}"; exec sleep 10"#;
+        const WIDTH: usize = 80;
+        let told = |tabs: &mut Tabs| {
+            let said = |entry: &TabEntry| {
+                let row = entry.core.row_string(0);
+                row.trim_end().strip_prefix("id ").map(str::to_string)
+            };
+            let all = |tabs: &Tabs| tabs.entries.iter().map(said).collect::<Option<Vec<_>>>();
+            pump_until(tabs, |tabs| all(tabs).is_some());
+            all(tabs).expect("every shell said its id")
+        };
+        let geom = || geom(WIDTH, 10);
+        let start = || {
+            let mut tabs = tabs_running(WIDTH, SAY_ID, &[]);
+            tabs.keep_ids();
+            tabs
+        };
+
+        let mut tabs = start();
+        if tabs.spawn_active_shell(None).is_err() {
+            eprintln!("fork/exec unavailable; skipping");
+            return;
+        }
+        tabs.open(geom(), false, None).expect("a second tab");
+        let first = told(&mut tabs);
+        assert_ne!(first[0], first[1], "each tab has its own");
+        assert!(
+            first
+                .iter()
+                .all(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            "an id that can name a file: {first:?}"
+        );
+        let saved = tabs.saved(false).expect("tabs");
+
+        let mut tabs = start();
+        tabs.reopen(&saved, None, geom(), false).expect("reopened");
+        tabs.open(geom(), false, None).expect("a new tab");
+        let again = told(&mut tabs);
+        assert_eq!(again[..2], first, "each reopened tab has the id it had");
+        assert!(!first.contains(&again[2]), "a new tab has none of theirs");
+
+        // A window that is not saved: its tabs never come back, the reopened ones included.
+        let mut tabs = tabs_running(WIDTH, SAY_ID, &[]);
+        tabs.reopen(&saved, None, geom(), false).expect("reopened");
+        assert_eq!(told(&mut tabs), ["unset", "unset"]);
     }
 
     #[test]
@@ -2449,6 +2560,7 @@ read -r _
         let tabs: Vec<_> = commands
             .iter()
             .map(|command| SavedTab {
+                uid: None,
                 screen: None,
                 dir: Some(&shell_dir),
                 command: Some(command.view()),
@@ -2595,6 +2707,7 @@ exec cat"#;
             .iter()
             .zip(dirs)
             .map(|(command, dir)| SavedTab {
+                uid: None,
                 screen: None,
                 dir: Some(dir),
                 command: Some(command.view()),
@@ -2688,6 +2801,7 @@ read -r _"#;
         let tabs: Vec<_> = commands
             .iter()
             .map(|command| SavedTab {
+                uid: None,
                 screen: None,
                 dir: None,
                 command: Some(command.view()),
@@ -2763,6 +2877,7 @@ exec cat -v"#;
         let argv = ["prog", "--resume", "abc"].map(str::to_string);
         let command = Command::new(dir, &argv).expect("a command");
         let tab = SavedTab {
+            uid: None,
             screen: None,
             dir: Some(&root),
             command: Some(command.view()),

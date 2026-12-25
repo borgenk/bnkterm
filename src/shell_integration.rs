@@ -290,12 +290,17 @@ fn create_integration_dir(bases: &[PathBuf]) -> std::io::Result<PathBuf> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("no usable base directory")))
 }
 
-/// 128 bits from the kernel's random source as 32 hex digits, for a name or a secret no
-/// other process can guess.
-pub(crate) fn random_token() -> std::io::Result<String> {
+/// 128 bits from the kernel's random source.
+pub(crate) fn random_bytes() -> std::io::Result<[u8; 16]> {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// random_bytes as 32 hex digits, for a name or a secret no other process can guess.
+pub(crate) fn random_token() -> std::io::Result<String> {
+    let bytes = random_bytes()?;
     let mut token = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         for nibble in [b >> 4, b & 0x0f] {

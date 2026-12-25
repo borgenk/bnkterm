@@ -91,6 +91,11 @@ pub fn terminal_env() -> Vec<EnvVar> {
             name: crate::program_resume::TOKEN_VAR,
             value: None,
         },
+        // Likewise the id of the tab this one was started from.
+        EnvVar {
+            name: crate::saved_windows::TAB_ID_VAR,
+            value: None,
+        },
     ]
 }
 

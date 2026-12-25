@@ -174,6 +174,9 @@ pub unsafe fn run(verbosity: Verbosity, restore: Restore) -> crate::error::Resul
     if let Some(claim) = opening.claim {
         state.reopen_screens = screens.then(|| claim.screens());
         state.window_save = WindowSave::start(claim, opening.saved.as_ref(), screens);
+        if state.window_save.is_some() {
+            state.tabs.keep_ids();
+        }
         // A window that is saved keeps the commands its programs report, except as root
         // and for a shell on the Flatpak host, whose processes this one cannot see.
         if state.window_save.is_some() && host.is_none() && !crate::program_resume::runs_as_root() {
@@ -1341,6 +1344,7 @@ mod tests {
                 .env("TERM", "foo")
                 .env("BNKTERM_KEEP", "kept")
                 .env("BNKTERM_ORIG_ZDOTDIR", "/stale/from/a/parent/bnkterm")
+                .env("BNKTERM_TAB_ID", "the tab a parent bnkterm runs in")
                 .env_remove("ZDOTDIR")
                 .env_remove("BNKTERM_SHELL_INTEGRATION")
                 .output()
@@ -1374,6 +1378,7 @@ mod tests {
             assert_eq!(get("TERM"), Some("xterm-256color"), "{tab} tab: overridden");
             assert_eq!(get("ZDOTDIR"), Some(zdotdir.as_str()), "{tab} tab: set");
             assert_eq!(get("BNKTERM_ORIG_ZDOTDIR"), None, "{tab} tab: removed");
+            assert_eq!(get("BNKTERM_TAB_ID"), None, "{tab} tab: another tab's id");
         }
         // What a link's opener inherits is this process's environment, untouched.
         assert_eq!(std::env::var("TERM").as_deref(), Ok("foo"));
